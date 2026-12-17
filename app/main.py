@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import random
 import sqlite3
 import subprocess
 import threading
-import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -14,45 +14,33 @@ from typing import Any
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from plexapi.server import PlexServer
 
 APP_DIR = Path(__file__).parent
 DB_PATH = Path(os.getenv("DATABASE_PATH", "/app/data/trivia.db"))
-FRAME_DIR = Path(os.getenv("FRAME_DIR", "/app/data/frames"))
 PLEX_URL = os.getenv("PLEX_URL", "").rstrip("/")
 PLEX_TOKEN = os.getenv("PLEX_TOKEN", "")
 PLEX_MOVIE_SECTION = os.getenv("PLEX_MOVIE_SECTION", "").strip()
 PLEX_PATH_PREFIX = os.getenv("PLEX_PATH_PREFIX", "")
 MEDIA_PATH_PREFIX = os.getenv("MEDIA_PATH_PREFIX", "/media")
-DEFAULT_SETTINGS = {
-    "frames_per_movie": max(1, min(10, int(os.getenv("FRAMES_PER_MOVIE", "3")))),
-    "auto_extract_threshold": max(1, min(100, int(os.getenv("AUTO_EXTRACT_THRESHOLD", "5")))),
-    "auto_extract_limit": max(1, min(200, int(os.getenv("AUTO_EXTRACT_LIMIT", "25")))),
-    "auto_extract_cooldown_seconds": max(60, int(os.getenv("AUTO_EXTRACT_COOLDOWN_SECONDS", "600"))),
-}
 
-# /app/data is commonly a mounted volume, which can hide directories created
-# in the image. Create the frames directory before StaticFiles validates it.
-FRAME_DIR.mkdir(parents=True, exist_ok=True)
-
-app = FastAPI(title="Plex Trivia", version="0.1.0")
+app = FastAPI(title="Plex Trivia", version="0.2.0")
 app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
-app.mount("/frames", StaticFiles(directory=FRAME_DIR), name="frames")
 _job_lock = threading.Lock()
+_cycle_lock = threading.Lock()
 _job_state: dict[str, Any] = {"running": False, "message": "Idle", "processed": 0, "total": 0}
-_last_auto_extract_at = 0.0
 
 
 def db() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 def init_db() -> None:
-    FRAME_DIR.mkdir(parents=True, exist_ok=True)
     with db() as conn:
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS movies (
@@ -65,6 +53,7 @@ def init_db() -> None:
           thumb TEXT,
           imported_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+        -- Retain old extracted frame data; new gameplay does not read or write it.
         CREATE TABLE IF NOT EXISTS frames (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
@@ -89,8 +78,30 @@ def init_db() -> None:
           answered INTEGER DEFAULT 0,
           created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS game_cycle (
+          id INTEGER PRIMARY KEY CHECK(id=1),
+          cycle_number INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT OR IGNORE INTO game_cycle(id,cycle_number) VALUES(1,1);
+        CREATE TABLE IF NOT EXISTS cycle_movies (
+          cycle_number INTEGER NOT NULL,
+          movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+          status TEXT NOT NULL CHECK(status IN ('reserved','attempted')),
+          reserved_at TEXT,
+          attempted_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY(cycle_number,movie_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_cycle_movies_movie ON cycle_movies(movie_id);
+        CREATE TABLE IF NOT EXISTS game_questions (
+          id TEXT PRIMARY KEY,
+          movie_id INTEGER NOT NULL REFERENCES movies(id),
+          correct_title TEXT NOT NULL,
+          correct_year INTEGER,
+          choices_json TEXT NOT NULL,
+          answered INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
         """)
-        conn.executemany("INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)", DEFAULT_SETTINGS.items())
 
 
 @app.on_event("startup")
@@ -101,18 +112,6 @@ def startup() -> None:
 class AnswerBody(BaseModel):
     question_id: str
     movie_id: int
-
-
-class SettingsBody(BaseModel):
-    frames_per_movie: int = Field(ge=1, le=10)
-    auto_extract_threshold: int = Field(ge=1, le=100)
-    auto_extract_limit: int = Field(ge=1, le=200)
-    auto_extract_cooldown_seconds: int = Field(ge=60, le=86400)
-
-
-def get_settings(conn: sqlite3.Connection) -> dict[str, int]:
-    rows = conn.execute("SELECT key,value FROM app_settings").fetchall()
-    return {row["key"]: row["value"] for row in rows}
 
 
 def plex_connection() -> PlexServer:
@@ -173,77 +172,75 @@ def scan_library() -> None:
             update_job(running=False, message=f"Scan failed: {exc}")
 
 
-def extract_frames() -> None:
-    with _job_lock:
-        update_job(running=True, message="Preparing frame extraction…", processed=0, total=0)
-        saved = missing_media = short_media = failed = 0
-        first_error = ""
-        first_missing_path = ""
-        try:
-            with db() as conn:
-                settings = get_settings(conn)
-                frames_per_movie = settings["frames_per_movie"]
-                limit = settings["auto_extract_limit"]
-                rows = conn.execute("""
-                  SELECT m.* FROM movies m
-                  LEFT JOIN frames f ON f.movie_id=m.id
-                  WHERE m.file_path IS NOT NULL
-                  GROUP BY m.id
-                  HAVING COUNT(f.id) < ?
-                  ORDER BY RANDOM() LIMIT ?
-                """, (frames_per_movie, max(1, min(200, limit)))).fetchall()
-                update_job(total=len(rows), message=f"Extracting frames from {len(rows)} movies…")
-                for index, movie in enumerate(rows, 1):
-                    source = mapped_media_path(movie["file_path"])
-                    if not source.exists():
-                        missing_media += 1
-                        if not first_missing_path:
-                            first_missing_path = f"{movie['file_path']} → {source}"
-                        update_job(processed=index, message=f"Missing media path for {movie['title']}: {source}")
-                        continue
-                    duration = (movie["duration_ms"] or 0) / 1000
-                    if duration < 60:
-                        short_media += 1
-                        update_job(processed=index, message=f"Skipped short or unknown-duration movie: {movie['title']}")
-                        continue
-                    existing = conn.execute("SELECT COUNT(*) FROM frames WHERE movie_id=?", (movie["id"],)).fetchone()[0]
-                    needed = max(0, frames_per_movie - existing)
-                    for _ in range(needed):
-                        # Avoid the opening and closing credits; sample between 8% and 88%.
-                        position = random.uniform(max(15, duration * 0.08), max(20, duration * 0.88))
-                        filename = f"{movie['id']}_{uuid.uuid4().hex[:12]}.jpg"
-                        output = FRAME_DIR / filename
-                        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(position),
-                                   "-i", str(source), "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2",
-                                   "-q:v", "3", "-y", str(output)]
-                        try:
-                            result = subprocess.run(command, capture_output=True, text=True, timeout=90)
-                            if result.returncode == 0 and output.exists() and output.stat().st_size > 5000:
-                                conn.execute("INSERT INTO frames(movie_id,filename,position_seconds) VALUES(?,?,?)",
-                                             (movie["id"], filename, position))
-                                saved += 1
-                            else:
-                                failed += 1
-                                if not first_error:
-                                    first_error = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "FFmpeg produced no valid image"
-                                output.unlink(missing_ok=True)
-                        except (OSError, subprocess.TimeoutExpired) as exc:
-                            failed += 1
-                            if not first_error:
-                                first_error = str(exc)
-                            output.unlink(missing_ok=True)
-                    update_job(processed=index, message=f"Processed {index} of {len(rows)}: saved {saved} stills")
-            summary = (f"Extraction finished: saved {saved} stills from {len(rows)} movies; "
-                       f"{missing_media} missing media paths, {short_media} short/unknown duration, {failed} FFmpeg failures.")
-            if not rows:
-                summary = "No movies need stills. Scan Plex first, check the stills-per-movie setting, or verify your media paths."
-            elif missing_media and first_missing_path:
-                summary += f" First missing path (Plex → container): {first_missing_path}. Check PLEX_PATH_PREFIX and MEDIA_PATH_PREFIX, or the /media volume mount."
-            if failed and first_error:
-                summary += f" First FFmpeg error: {first_error}"
-            update_job(running=False, processed=len(rows), total=len(rows), message=summary)
-        except Exception as exc:
-            update_job(running=False, message=f"Frame extraction failed: {exc}")
+def claim_movie() -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+    """Reserve one eligible movie atomically so concurrent questions stay distinct."""
+    with _cycle_lock, db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # Recover reservations left behind by a killed worker.
+        conn.execute("DELETE FROM cycle_movies WHERE status='reserved' AND reserved_at < datetime('now','-5 minutes')")
+        eligible_count = conn.execute("""SELECT COUNT(*) FROM movies
+          WHERE file_path IS NOT NULL AND duration_ms >= 60000""").fetchone()[0]
+        if eligible_count < 4:
+            raise HTTPException(409, "At least four movies with readable paths and a known duration of 60 seconds or more are required.")
+
+        cycle = conn.execute("SELECT cycle_number FROM game_cycle WHERE id=1").fetchone()[0]
+        def next_candidate() -> sqlite3.Row | None:
+            return conn.execute("""SELECT m.* FROM movies m
+              WHERE m.file_path IS NOT NULL AND m.duration_ms >= 60000
+                AND NOT EXISTS (SELECT 1 FROM cycle_movies c WHERE c.cycle_number=? AND c.movie_id=m.id)
+              ORDER BY RANDOM() LIMIT 1""", (cycle,)).fetchone()
+
+        movie = next_candidate()
+        if movie is None:
+            in_flight = conn.execute("SELECT COUNT(*) FROM cycle_movies WHERE cycle_number=? AND status='reserved'", (cycle,)).fetchone()[0]
+            if in_flight:
+                raise HTTPException(409, "All remaining movies in this cycle are currently being prepared. Try again in a moment.")
+            cycle += 1
+            conn.execute("UPDATE game_cycle SET cycle_number=? WHERE id=1", (cycle,))
+            movie = next_candidate()
+        if movie is None:
+            raise HTTPException(409, "No eligible movies are available. Scan Plex and verify media paths and movie durations.")
+
+        distractors = conn.execute("SELECT id,title,year FROM movies WHERE id != ? ORDER BY RANDOM() LIMIT 3", (movie["id"],)).fetchall()
+        if len(distractors) < 3:
+            raise HTTPException(409, "At least four imported movies are required to play multiple-choice trivia.")
+        conn.execute("INSERT INTO cycle_movies(cycle_number,movie_id,status,reserved_at) VALUES(?,?,'reserved',CURRENT_TIMESTAMP)",
+                     (cycle, movie["id"]))
+        choices = [{"id": movie["id"], "title": movie["title"], "year": movie["year"]}]
+        choices.extend(dict(row) for row in distractors)
+        random.shuffle(choices)
+        return dict(movie), choices, cycle
+
+
+def mark_movie_attempted(cycle: int, movie_id: int) -> None:
+    with db() as conn:
+        conn.execute("""UPDATE cycle_movies SET status='attempted',reserved_at=NULL,attempted_at=CURRENT_TIMESTAMP
+          WHERE cycle_number=? AND movie_id=?""", (cycle, movie_id))
+
+
+def render_still(movie: dict[str, Any]) -> bytes:
+    source = mapped_media_path(movie["file_path"])
+    if not source.is_file():
+        raise HTTPException(404, f"Movie file is unavailable inside the container: {source}")
+    duration = (movie["duration_ms"] or 0) / 1000
+    if duration < 60:
+        raise HTTPException(422, "Movie duration must be at least 60 seconds to generate a still.")
+    # Sample away from the start/end where titles and credits are more likely.
+    position = random.uniform(max(15, duration * 0.08), max(20, duration * 0.88))
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(position),
+               "-i", str(source), "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2",
+               "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=90)
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(504, "Still generation timed out while reading this movie.") from exc
+    except OSError as exc:
+        raise HTTPException(503, f"Could not run FFmpeg: {exc}") from exc
+    if result.returncode != 0 or len(result.stdout) < 5000:
+        detail = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        message = detail[-1] if detail else "FFmpeg did not produce a valid still."
+        raise HTTPException(422, f"Could not generate a still for {movie['title']}: {message}")
+    return result.stdout
 
 
 @app.get("/")
@@ -251,33 +248,19 @@ def home() -> FileResponse:
     return FileResponse(APP_DIR / "static" / "index.html")
 
 
-@app.get("/api/settings")
-def read_settings() -> dict[str, int]:
-    with db() as conn:
-        return get_settings(conn)
-
-
-@app.put("/api/settings")
-def save_settings(body: SettingsBody) -> dict[str, Any]:
-    values = body.model_dump()
-    with db() as conn:
-        conn.executemany("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                         values.items())
-    return {"settings": values, "message": "Settings saved."}
-
-
 @app.get("/api/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": "0.1.0"}
+    return {"status": "ok", "version": "0.2.0"}
 
 
 @app.get("/api/status")
 def status() -> dict[str, Any]:
     with db() as conn:
         movies = conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0]
-        frames = conn.execute("SELECT COUNT(*) FROM frames").fetchone()[0]
+        eligible = conn.execute("SELECT COUNT(*) FROM movies WHERE file_path IS NOT NULL AND duration_ms >= 60000").fetchone()[0]
+        cycle = conn.execute("SELECT cycle_number FROM game_cycle WHERE id=1").fetchone()
     return {"plex_configured": bool(PLEX_URL and PLEX_TOKEN and "REPLACE_WITH" not in PLEX_TOKEN and "YOUR_PLEX" not in PLEX_TOKEN),
-            "movies": movies, "frames": frames, "job": dict(_job_state)}
+            "movies": movies, "eligible_movies": eligible, "cycle": cycle[0] if cycle else 1, "job": dict(_job_state)}
 
 
 @app.get("/api/plex/test")
@@ -295,14 +278,6 @@ def start_scan(background_tasks: BackgroundTasks) -> dict[str, str]:
     return {"message": "Plex library scan started."}
 
 
-@app.post("/api/extract")
-def start_extract(background_tasks: BackgroundTasks) -> dict[str, str]:
-    if _job_state["running"]:
-        raise HTTPException(409, "Another background job is already running.")
-    background_tasks.add_task(extract_frames)
-    return {"message": "Frame extraction started."}
-
-
 @app.get("/api/movies")
 def list_movies(q: str = "", limit: int = 100, offset: int = 0) -> dict[str, Any]:
     limit = max(1, min(500, limit))
@@ -310,90 +285,62 @@ def list_movies(q: str = "", limit: int = 100, offset: int = 0) -> dict[str, Any
         where = "WHERE title LIKE ?" if q else ""
         params: tuple[Any, ...] = (f"%{q}%",) if q else ()
         total = conn.execute(f"SELECT COUNT(*) FROM movies {where}", params).fetchone()[0]
-        rows = conn.execute(f"""SELECT m.id,m.title,m.year,COUNT(f.id) AS frame_count
-          FROM movies m LEFT JOIN frames f ON f.movie_id=m.id {where}
-          GROUP BY m.id ORDER BY m.title LIMIT ? OFFSET ?""", (*params, limit, offset)).fetchall()
-    return {"total": total, "items": [dict(r) for r in rows]}
-
-
-def maybe_start_auto_extraction(unused_frames: int) -> bool:
-    global _last_auto_extract_at
-    now = time.monotonic()
-    if _job_state["running"]:
-        return False
-    with db() as conn:
-        settings = get_settings(conn)
-    if unused_frames > settings["auto_extract_threshold"]:
-        return False
-    if now - _last_auto_extract_at < settings["auto_extract_cooldown_seconds"]:
-        return False
-    if not _job_lock.acquire(blocking=False):
-        return False
-    try:
-        if _job_state["running"]:
-            return False
-        _last_auto_extract_at = now
-        update_job(running=True, message="Automatic extraction queued…", processed=0, total=0)
-        try:
-            threading.Thread(target=extract_frames, daemon=True).start()
-        except RuntimeError as exc:
-            update_job(running=False, message=f"Could not start automatic extraction: {exc}")
-            return False
-        return True
-    finally:
-        _job_lock.release()
+        rows = conn.execute(f"""SELECT m.id,m.title,m.year,
+          CASE WHEN m.file_path IS NOT NULL AND m.duration_ms >= 60000 THEN 1 ELSE 0 END AS playable
+          FROM movies m {where} ORDER BY m.title LIMIT ? OFFSET ?""", (*params, limit, offset)).fetchall()
+    return {"total": total, "items": [dict(row) for row in rows]}
 
 
 @app.post("/api/question")
 def new_question() -> dict[str, Any]:
-    with db() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        unused_count = conn.execute("SELECT COUNT(*) FROM frames f LEFT JOIN used_frames u ON u.frame_id=f.id WHERE u.frame_id IS NULL").fetchone()[0]
-        # Request more frames as the current cycle is exhausted, before resetting it.
-        maybe_start_auto_extraction(unused_count)
-        if unused_count == 0:
-            # Begin a new cycle only after every still has been presented.
-            conn.execute("DELETE FROM used_frames")
-        frames = conn.execute("""SELECT f.id AS frame_id,f.filename,m.id AS movie_id,m.title,m.year
-          FROM frames f JOIN movies m ON m.id=f.movie_id
-          LEFT JOIN used_frames u ON u.frame_id=f.id
-          WHERE u.frame_id IS NULL ORDER BY RANDOM() LIMIT 1""").fetchone()
-        if not frames:
-            if _job_state["running"]:
-                raise HTTPException(409, "No unused stills are available yet. Automatic extraction has started; try again shortly.")
-            raise HTTPException(409, "No screenshots are available yet. Scan Plex and extract movie frames first.")
-        distractors = conn.execute("SELECT id,title,year FROM movies WHERE id != ? ORDER BY RANDOM() LIMIT 3",
-                                   (frames["movie_id"],)).fetchall()
-        if len(distractors) < 3:
-            raise HTTPException(409, "At least four movies are required to play multiple-choice trivia.")
-        choices = [{"id": frames["movie_id"], "title": frames["title"], "year": frames["year"]}]
-        choices.extend([dict(r) for r in distractors])
-        random.shuffle(choices)
-        question_id = uuid.uuid4().hex
-        conn.execute("INSERT INTO questions(id,frame_id,correct_movie_id,choices_json) VALUES(?,?,?,?)",
-                     (question_id, frames["frame_id"], frames["movie_id"], json.dumps(choices)))
-        conn.execute("INSERT INTO used_frames(frame_id) VALUES(?)", (frames["frame_id"],))
-        return {"question_id": question_id, "image": f"/frames/{frames['filename']}",
-                "choices": [{"id": c["id"], "label": f"{c['title']}" + (f" ({c['year']})" if c["year"] else "")} for c in choices]}
+    movie, choices, cycle = claim_movie()
+    try:
+        image_bytes = render_still(movie)
+    except HTTPException:
+        mark_movie_attempted(cycle, movie["id"])
+        raise
+    except Exception:
+        mark_movie_attempted(cycle, movie["id"])
+        raise
+
+    question_id = uuid.uuid4().hex
+    try:
+        with db() as conn:
+            conn.execute("""INSERT INTO game_questions(id,movie_id,correct_title,correct_year,choices_json)
+              VALUES(?,?,?,?,?)""", (question_id, movie["id"], movie["title"], movie["year"], json.dumps(choices)))
+            conn.execute("""UPDATE cycle_movies SET status='attempted',reserved_at=NULL,attempted_at=CURRENT_TIMESTAMP
+              WHERE cycle_number=? AND movie_id=?""", (cycle, movie["id"]))
+    except Exception:
+        mark_movie_attempted(cycle, movie["id"])
+        raise
+    return {
+        "question_id": question_id,
+        "image": "data:image/jpeg;base64," + base64.b64encode(image_bytes).decode("ascii"),
+        "choices": [{"id": c["id"], "label": f"{c['title']}" + (f" ({c['year']})" if c["year"] else "")} for c in choices],
+    }
 
 
 @app.post("/api/answer")
 def answer(body: AnswerBody) -> dict[str, Any]:
     with db() as conn:
-        row = conn.execute("""SELECT q.correct_movie_id,q.answered,m.title,m.year
+        row = conn.execute("""SELECT correct_movie_id,answered,m.title,m.year
           FROM questions q JOIN movies m ON m.id=q.correct_movie_id WHERE q.id=?""", (body.question_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Question not found.")
-        if row["answered"]:
-            raise HTTPException(409, "This question has already been answered.")
-        conn.execute("UPDATE questions SET answered=1 WHERE id=?", (body.question_id,))
-        return {"correct": int(body.movie_id) == row["correct_movie_id"],
-                "correct_movie": row["title"] + (f" ({row['year']})" if row["year"] else "")}
-
-
-@app.get("/api/frames/recent")
-def recent_frames(limit: int = 30) -> dict[str, Any]:
-    with db() as conn:
-        rows = conn.execute("""SELECT f.filename,m.title,m.year FROM frames f JOIN movies m ON m.id=f.movie_id
-          ORDER BY f.created_at DESC LIMIT ?""", (max(1, min(100, limit)),)).fetchall()
-    return {"items": [{"image": f"/frames/{r['filename']}", "title": r['title'], "year": r['year']} for r in rows]}
+        if row:
+            if row["answered"]:
+                raise HTTPException(409, "This question has already been answered.")
+            conn.execute("UPDATE questions SET answered=1 WHERE id=?", (body.question_id,))
+            title = row["title"]
+            year = row["year"]
+            correct_id = row["correct_movie_id"]
+        else:
+            row = conn.execute("SELECT movie_id,correct_title,correct_year,answered FROM game_questions WHERE id=?", (body.question_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "Question not found.")
+            if row["answered"]:
+                raise HTTPException(409, "This question has already been answered.")
+            conn.execute("UPDATE game_questions SET answered=1 WHERE id=?", (body.question_id,))
+            title = row["correct_title"]
+            year = row["correct_year"]
+            correct_id = row["movie_id"]
+        return {"correct": int(body.movie_id) == correct_id,
+                "correct_movie": title + (f" ({year})" if year else "")}

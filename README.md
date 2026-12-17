@@ -1,6 +1,6 @@
-# Plex Trivia (v0.1.1)
+# Plex Trivia (v0.2.0)
 
-A self-hosted movie-still trivia MVP for a Plex library. It imports movie metadata from Plex, extracts still frames with FFmpeg, and serves a browser-based multiple-choice game.
+A self-hosted movie-still trivia app for a Plex library. It imports movie metadata from Plex, generates a still on demand with FFmpeg for each question, and serves a browser-based multiple-choice game. Generated stills are sent directly to the browser and are not saved by the app.
 
 The application is **platform-independent**. It does not call TrueNAS APIs and does not require TrueNAS-specific libraries. TrueNAS is simply one supported Docker host.
 
@@ -76,7 +76,7 @@ Compose automatically merges `compose.override.yaml` with `compose.yaml`. The ov
 Use the TrueNAS **Custom App** workflow and specify the published container image. Configure the same settings through the app form:
 
 - Container port `8000`; publish it on a host port such as `8095`.
-- Environment variables: `PLEX_URL`, `PLEX_TOKEN`, `PLEX_PATH_PREFIX`, `MEDIA_PATH_PREFIX`, `DATABASE_PATH`, and `FRAME_DIR`. Extraction tuning is configured in the app's Settings page.
+- Environment variables: `PLEX_URL`, `PLEX_TOKEN`, `PLEX_PATH_PREFIX`, `MEDIA_PATH_PREFIX`, and `DATABASE_PATH`. Generated stills are not stored, so no frame-directory setting is needed.
 - Persistent host dataset mounted at `/app/data`.
 - Host movie directory mounted at `/media` with read-only access.
 
@@ -89,18 +89,17 @@ The GHCR image must exist before TrueNAS can pull it. Publishing automation and 
 1. Open **Setup & Admin**.
 2. Select **Test Plex connection**. It lists movie library section IDs.
 3. Select **Scan movie library**.
-4. When the scan completes, select **Extract more stills**. Each batch processes up to the configured movies-per-batch count and brings eligible movies up to the configured stills-per-movie maximum.
-5. Configure stills per movie, auto-extraction threshold, batch size, and cooldown on the in-app **Settings** page. Defaults are 3 stills per movie, 5 unused stills before auto-extraction, 25 movies per batch, and a 10-minute cooldown. These values are saved in the persistent app database, so they survive restarts.
+4. Start a game. The app chooses a random playable movie that has not appeared in the current cycle, generates one still from its media file with FFmpeg, and returns it directly to the browser. The generated image is not written to disk.
 
-Each still is shown once per cycle before the game starts another randomized cycle. Automatic extraction requires valid Plex-to-container media path mapping and a readable media mount. The first extraction batch may take a while; progress is visible in the admin page.
+Each playable movie appears once per cycle. When every playable movie has been attempted, a new randomized cycle begins. A movie remains counted as attempted even if its file is missing or FFmpeg cannot render it, so a bad media entry won’t repeatedly stall the cycle. A new question can take a few seconds while FFmpeg seeks and extracts a still; media path mapping must be correct and files readable from the container.
 
-## Notes and limitations in v0.1.1
+## Notes and limitations in v0.2.0
 
-- Solo, multiple-choice movie-still trivia only.
-- At least four movies and one extracted still are required.
-- Frame extraction is sampled between approximately 8% and 88% of each movie's duration. It does not yet detect credits, black frames, logos, or spoilers intelligently.
-- The quiz currently awards 100 points per correct answer; no timer or persistent player profiles yet.
-- Metadata and extracted stills are stored in the persistent `/app/data` volume.
+- Solo, multiple-choice movie-still trivia only; at least four imported movies are required.
+- Only movies with a readable mounted path and known duration of at least 60 seconds can be selected.
+- Still selection is sampled between approximately 8% and 88% of movie duration. It does not detect credits, black frames, logos, or spoilers intelligently.
+- The quiz awards 100 points per correct answer; no timer or persistent player profiles yet.
+- Movie metadata and game-cycle history are stored in `/app/data`. Existing frame files and records from older versions are retained but are no longer used for gameplay.
 - The service is intended for a trusted home LAN. It has no user authentication and should not be exposed directly to the internet.
 - Media access is read-only. Plex is never modified.
 

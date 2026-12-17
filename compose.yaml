@@ -13,7 +13,6 @@ services:
       PLEX_PATH_PREFIX: ${PLEX_PATH_PREFIX:-}
       MEDIA_PATH_PREFIX: ${MEDIA_PATH_PREFIX:-/media}
       DATABASE_PATH: /app/data/trivia.db
-      FRAME_DIR: /app/data/frames
     volumes:
       - plex-trivia-data:/app/data
       - ${PLEX_MEDIA_HOST_PATH:?Set PLEX_MEDIA_HOST_PATH in your local .env}:/media:ro
