@@ -1,0 +1,28 @@
+services:
+  plex-trivia:
+    image: ${PLEX_TRIVIA_IMAGE:-ghcr.io/your-github-username/plex-trivia:latest}
+    restart: unless-stopped
+    ports:
+      - "${TRIVIA_PORT:-8095}:8000"
+    env_file:
+      - .env
+    environment:
+      # Container paths and application tuning. Instance-specific Plex values
+      # are supplied through the untracked .env file or the host app manager.
+      PLEX_MOVIE_SECTION: ${PLEX_MOVIE_SECTION:-}
+      PLEX_PATH_PREFIX: ${PLEX_PATH_PREFIX:-}
+      MEDIA_PATH_PREFIX: ${MEDIA_PATH_PREFIX:-/media}
+      FRAMES_PER_MOVIE: ${FRAMES_PER_MOVIE:-3}
+      DATABASE_PATH: /app/data/trivia.db
+      FRAME_DIR: /app/data/frames
+    volumes:
+      - plex-trivia-data:/app/data
+      - ${PLEX_MEDIA_HOST_PATH:?Set PLEX_MEDIA_HOST_PATH in your local .env}:/media:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  plex-trivia-data:

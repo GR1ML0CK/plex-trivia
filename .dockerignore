@@ -1,0 +1,11 @@
+.git
+.github
+.env
+compose.override.yaml
+compose.override.yaml.example
+data/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store

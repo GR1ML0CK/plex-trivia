@@ -1,0 +1,4 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+plexapi==4.17.0
+Pillow==11.2.1

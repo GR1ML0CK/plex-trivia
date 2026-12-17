@@ -1,0 +1,8 @@
+# Optional developer override. Copy to compose.override.yaml (gitignored).
+# This builds the image from the checked-out source instead of pulling GHCR.
+services:
+  plex-trivia:
+    image: plex-trivia:local
+    build:
+      context: .
+      dockerfile: Dockerfile

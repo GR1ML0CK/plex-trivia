@@ -1,0 +1,10 @@
+/.idea/
+!/data/
+.env
+compose.override.yaml
+/data/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
