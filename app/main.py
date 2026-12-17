@@ -26,6 +26,10 @@ PLEX_PATH_PREFIX = os.getenv("PLEX_PATH_PREFIX", "")
 MEDIA_PATH_PREFIX = os.getenv("MEDIA_PATH_PREFIX", "/media")
 FRAMES_PER_MOVIE = max(1, min(10, int(os.getenv("FRAMES_PER_MOVIE", "3"))))
 
+# /app/data is commonly a mounted volume, which can hide directories created
+# in the image. Create the frames directory before StaticFiles validates it.
+FRAME_DIR.mkdir(parents=True, exist_ok=True)
+
 app = FastAPI(title="Plex Trivia", version="0.1.0")
 app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 app.mount("/frames", StaticFiles(directory=FRAME_DIR), name="frames")
@@ -144,6 +148,8 @@ def scan_library() -> None:
 def extract_frames(limit: int = 25) -> None:
     with _job_lock:
         update_job(running=True, message="Preparing frame extraction…", processed=0, total=0)
+        saved = missing_media = short_media = failed = 0
+        first_error = ""
         try:
             with db() as conn:
                 rows = conn.execute("""
@@ -158,10 +164,13 @@ def extract_frames(limit: int = 25) -> None:
                 for index, movie in enumerate(rows, 1):
                     source = mapped_media_path(movie["file_path"])
                     if not source.exists():
-                        update_job(processed=index, message=f"Skipped missing media path: {movie['title']}")
+                        missing_media += 1
+                        update_job(processed=index, message=f"Missing media path for {movie['title']}: {source}")
                         continue
                     duration = (movie["duration_ms"] or 0) / 1000
                     if duration < 60:
+                        short_media += 1
+                        update_job(processed=index, message=f"Skipped short or unknown-duration movie: {movie['title']}")
                         continue
                     existing = conn.execute("SELECT COUNT(*) FROM frames WHERE movie_id=?", (movie["id"],)).fetchone()[0]
                     needed = max(0, FRAMES_PER_MOVIE - existing)
@@ -173,14 +182,30 @@ def extract_frames(limit: int = 25) -> None:
                         command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(position),
                                    "-i", str(source), "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2",
                                    "-q:v", "3", "-y", str(output)]
-                        result = subprocess.run(command, capture_output=True, text=True, timeout=90)
-                        if result.returncode == 0 and output.exists() and output.stat().st_size > 5000:
-                            conn.execute("INSERT INTO frames(movie_id,filename,position_seconds) VALUES(?,?,?)",
-                                         (movie["id"], filename, position))
-                        else:
+                        try:
+                            result = subprocess.run(command, capture_output=True, text=True, timeout=90)
+                            if result.returncode == 0 and output.exists() and output.stat().st_size > 5000:
+                                conn.execute("INSERT INTO frames(movie_id,filename,position_seconds) VALUES(?,?,?)",
+                                             (movie["id"], filename, position))
+                                saved += 1
+                            else:
+                                failed += 1
+                                if not first_error:
+                                    first_error = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "FFmpeg produced no valid image"
+                                output.unlink(missing_ok=True)
+                        except (OSError, subprocess.TimeoutExpired) as exc:
+                            failed += 1
+                            if not first_error:
+                                first_error = str(exc)
                             output.unlink(missing_ok=True)
-                    update_job(processed=index, message=f"Processed {index} of {len(rows)}: {movie['title']}")
-            update_job(running=False, processed=len(rows), total=len(rows), message=f"Frame extraction finished for {len(rows)} movies.")
+                    update_job(processed=index, message=f"Processed {index} of {len(rows)}: saved {saved} stills")
+            summary = (f"Extraction finished: saved {saved} stills from {len(rows)} movies; "
+                       f"{missing_media} missing media paths, {short_media} short/unknown duration, {failed} FFmpeg failures.")
+            if not rows:
+                summary = "No movies need stills. Scan Plex first, check FRAMES_PER_MOVIE, or verify your media paths."
+            elif failed and first_error:
+                summary += f" First FFmpeg error: {first_error}"
+            update_job(running=False, processed=len(rows), total=len(rows), message=summary)
         except Exception as exc:
             update_job(running=False, message=f"Frame extraction failed: {exc}")
 
