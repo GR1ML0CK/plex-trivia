@@ -90,9 +90,9 @@ The GHCR image must exist before TrueNAS can pull it. Publishing automation and 
 2. Select **Test Plex connection**. It lists movie library section IDs.
 3. Select **Scan movie library**.
 4. When the scan completes, select **Extract more stills**. Each batch processes up to 25 movies that have fewer than `FRAMES_PER_MOVIE` images.
-5. Repeat extraction batches until you have enough images.
+5. The game automatically starts a background extraction batch when the unused-still pool reaches `AUTO_EXTRACT_THRESHOLD` (default 5), subject to a 10-minute cooldown. Existing stills remain in storage and are not deleted.
 
-The first extraction batch may take a while. Keep the app running; progress is visible in the admin page.
+Each still is shown once per cycle before the game starts another randomized cycle. Automatic extraction requires valid Plex-to-container media path mapping and a readable media mount. The first extraction batch may take a while; progress is visible in the admin page.
 
 ## Notes and limitations in v0.1.1
 

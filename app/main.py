@@ -6,6 +6,7 @@ import random
 import sqlite3
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,9 @@ PLEX_MOVIE_SECTION = os.getenv("PLEX_MOVIE_SECTION", "").strip()
 PLEX_PATH_PREFIX = os.getenv("PLEX_PATH_PREFIX", "")
 MEDIA_PATH_PREFIX = os.getenv("MEDIA_PATH_PREFIX", "/media")
 FRAMES_PER_MOVIE = max(1, min(10, int(os.getenv("FRAMES_PER_MOVIE", "3"))))
+AUTO_EXTRACT_THRESHOLD = max(1, min(100, int(os.getenv("AUTO_EXTRACT_THRESHOLD", "5"))))
+AUTO_EXTRACT_LIMIT = max(1, min(200, int(os.getenv("AUTO_EXTRACT_LIMIT", "25"))))
+AUTO_EXTRACT_COOLDOWN_SECONDS = max(60, int(os.getenv("AUTO_EXTRACT_COOLDOWN_SECONDS", "600")))
 
 # /app/data is commonly a mounted volume, which can hide directories created
 # in the image. Create the frames directory before StaticFiles validates it.
@@ -35,6 +39,7 @@ app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 app.mount("/frames", StaticFiles(directory=FRAME_DIR), name="frames")
 _job_lock = threading.Lock()
 _job_state: dict[str, Any] = {"running": False, "message": "Idle", "processed": 0, "total": 0}
+_last_auto_extract_at = 0.0
 
 
 def db() -> sqlite3.Connection:
@@ -66,6 +71,10 @@ def init_db() -> None:
           created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         CREATE INDEX IF NOT EXISTS idx_frames_movie ON frames(movie_id);
+        CREATE TABLE IF NOT EXISTS used_frames (
+          frame_id INTEGER PRIMARY KEY REFERENCES frames(id) ON DELETE CASCADE,
+          used_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
         CREATE TABLE IF NOT EXISTS questions (
           id TEXT PRIMARY KEY,
           frame_id INTEGER NOT NULL REFERENCES frames(id),
@@ -270,12 +279,47 @@ def list_movies(q: str = "", limit: int = 100, offset: int = 0) -> dict[str, Any
     return {"total": total, "items": [dict(r) for r in rows]}
 
 
+def maybe_start_auto_extraction(unused_frames: int) -> bool:
+    global _last_auto_extract_at
+    now = time.monotonic()
+    if unused_frames > AUTO_EXTRACT_THRESHOLD or _job_state["running"]:
+        return False
+    if now - _last_auto_extract_at < AUTO_EXTRACT_COOLDOWN_SECONDS:
+        return False
+    if not _job_lock.acquire(blocking=False):
+        return False
+    try:
+        if _job_state["running"]:
+            return False
+        _last_auto_extract_at = now
+        update_job(running=True, message="Automatic extraction queued…", processed=0, total=0)
+        try:
+            threading.Thread(target=extract_frames, args=(AUTO_EXTRACT_LIMIT,), daemon=True).start()
+        except RuntimeError as exc:
+            update_job(running=False, message=f"Could not start automatic extraction: {exc}")
+            return False
+        return True
+    finally:
+        _job_lock.release()
+
+
 @app.post("/api/question")
 def new_question() -> dict[str, Any]:
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        unused_count = conn.execute("SELECT COUNT(*) FROM frames f LEFT JOIN used_frames u ON u.frame_id=f.id WHERE u.frame_id IS NULL").fetchone()[0]
+        # Request more frames as the current cycle is exhausted, before resetting it.
+        maybe_start_auto_extraction(unused_count)
+        if unused_count == 0:
+            # Begin a new cycle only after every still has been presented.
+            conn.execute("DELETE FROM used_frames")
         frames = conn.execute("""SELECT f.id AS frame_id,f.filename,m.id AS movie_id,m.title,m.year
-          FROM frames f JOIN movies m ON m.id=f.movie_id ORDER BY RANDOM() LIMIT 1""").fetchone()
+          FROM frames f JOIN movies m ON m.id=f.movie_id
+          LEFT JOIN used_frames u ON u.frame_id=f.id
+          WHERE u.frame_id IS NULL ORDER BY RANDOM() LIMIT 1""").fetchone()
         if not frames:
+            if _job_state["running"]:
+                raise HTTPException(409, "No unused stills are available yet. Automatic extraction has started; try again shortly.")
             raise HTTPException(409, "No screenshots are available yet. Scan Plex and extract movie frames first.")
         distractors = conn.execute("SELECT id,title,year FROM movies WHERE id != ? ORDER BY RANDOM() LIMIT 3",
                                    (frames["movie_id"],)).fetchall()
@@ -287,6 +331,7 @@ def new_question() -> dict[str, Any]:
         question_id = uuid.uuid4().hex
         conn.execute("INSERT INTO questions(id,frame_id,correct_movie_id,choices_json) VALUES(?,?,?,?)",
                      (question_id, frames["frame_id"], frames["movie_id"], json.dumps(choices)))
+        conn.execute("INSERT INTO used_frames(frame_id) VALUES(?)", (frames["frame_id"],))
         return {"question_id": question_id, "image": f"/frames/{frames['filename']}",
                 "choices": [{"id": c["id"], "label": f"{c['title']}" + (f" ({c['year']})" if c["year"] else "")} for c in choices]}
 
