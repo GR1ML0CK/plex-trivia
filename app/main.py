@@ -150,6 +150,7 @@ def extract_frames(limit: int = 25) -> None:
         update_job(running=True, message="Preparing frame extraction…", processed=0, total=0)
         saved = missing_media = short_media = failed = 0
         first_error = ""
+        first_missing_path = ""
         try:
             with db() as conn:
                 rows = conn.execute("""
@@ -165,6 +166,8 @@ def extract_frames(limit: int = 25) -> None:
                     source = mapped_media_path(movie["file_path"])
                     if not source.exists():
                         missing_media += 1
+                        if not first_missing_path:
+                            first_missing_path = f"{movie['file_path']} → {source}"
                         update_job(processed=index, message=f"Missing media path for {movie['title']}: {source}")
                         continue
                     duration = (movie["duration_ms"] or 0) / 1000
@@ -203,7 +206,9 @@ def extract_frames(limit: int = 25) -> None:
                        f"{missing_media} missing media paths, {short_media} short/unknown duration, {failed} FFmpeg failures.")
             if not rows:
                 summary = "No movies need stills. Scan Plex first, check FRAMES_PER_MOVIE, or verify your media paths."
-            elif failed and first_error:
+            elif missing_media and first_missing_path:
+                summary += f" First missing path (Plex → container): {first_missing_path}. Check PLEX_PATH_PREFIX and MEDIA_PATH_PREFIX, or the /media volume mount."
+            if failed and first_error:
                 summary += f" First FFmpeg error: {first_error}"
             update_job(running=False, processed=len(rows), total=len(rows), message=summary)
         except Exception as exc:
