@@ -1,6 +1,6 @@
 services:
   plex-trivia:
-    image: ${PLEX_TRIVIA_IMAGE:-ghcr.io/your-github-username/plex-trivia:latest}
+    image: ${PLEX_TRIVIA_IMAGE:-ghcr.io/GR1ML0CK/plex-trivia:latest}
     restart: unless-stopped
     ports:
       - "${TRIVIA_PORT:-8095}:8000"
