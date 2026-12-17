@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from plexapi.server import PlexServer
 
 APP_DIR = Path(__file__).parent
@@ -25,10 +25,12 @@ PLEX_TOKEN = os.getenv("PLEX_TOKEN", "")
 PLEX_MOVIE_SECTION = os.getenv("PLEX_MOVIE_SECTION", "").strip()
 PLEX_PATH_PREFIX = os.getenv("PLEX_PATH_PREFIX", "")
 MEDIA_PATH_PREFIX = os.getenv("MEDIA_PATH_PREFIX", "/media")
-FRAMES_PER_MOVIE = max(1, min(10, int(os.getenv("FRAMES_PER_MOVIE", "3"))))
-AUTO_EXTRACT_THRESHOLD = max(1, min(100, int(os.getenv("AUTO_EXTRACT_THRESHOLD", "5"))))
-AUTO_EXTRACT_LIMIT = max(1, min(200, int(os.getenv("AUTO_EXTRACT_LIMIT", "25"))))
-AUTO_EXTRACT_COOLDOWN_SECONDS = max(60, int(os.getenv("AUTO_EXTRACT_COOLDOWN_SECONDS", "600")))
+DEFAULT_SETTINGS = {
+    "frames_per_movie": max(1, min(10, int(os.getenv("FRAMES_PER_MOVIE", "3")))),
+    "auto_extract_threshold": max(1, min(100, int(os.getenv("AUTO_EXTRACT_THRESHOLD", "5")))),
+    "auto_extract_limit": max(1, min(200, int(os.getenv("AUTO_EXTRACT_LIMIT", "25")))),
+    "auto_extract_cooldown_seconds": max(60, int(os.getenv("AUTO_EXTRACT_COOLDOWN_SECONDS", "600"))),
+}
 
 # /app/data is commonly a mounted volume, which can hide directories created
 # in the image. Create the frames directory before StaticFiles validates it.
@@ -75,6 +77,10 @@ def init_db() -> None:
           frame_id INTEGER PRIMARY KEY REFERENCES frames(id) ON DELETE CASCADE,
           used_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS app_settings (
+          key TEXT PRIMARY KEY,
+          value INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS questions (
           id TEXT PRIMARY KEY,
           frame_id INTEGER NOT NULL REFERENCES frames(id),
@@ -84,6 +90,7 @@ def init_db() -> None:
           created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         """)
+        conn.executemany("INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)", DEFAULT_SETTINGS.items())
 
 
 @app.on_event("startup")
@@ -94,6 +101,18 @@ def startup() -> None:
 class AnswerBody(BaseModel):
     question_id: str
     movie_id: int
+
+
+class SettingsBody(BaseModel):
+    frames_per_movie: int = Field(ge=1, le=10)
+    auto_extract_threshold: int = Field(ge=1, le=100)
+    auto_extract_limit: int = Field(ge=1, le=200)
+    auto_extract_cooldown_seconds: int = Field(ge=60, le=86400)
+
+
+def get_settings(conn: sqlite3.Connection) -> dict[str, int]:
+    rows = conn.execute("SELECT key,value FROM app_settings").fetchall()
+    return {row["key"]: row["value"] for row in rows}
 
 
 def plex_connection() -> PlexServer:
@@ -154,7 +173,7 @@ def scan_library() -> None:
             update_job(running=False, message=f"Scan failed: {exc}")
 
 
-def extract_frames(limit: int = 25) -> None:
+def extract_frames() -> None:
     with _job_lock:
         update_job(running=True, message="Preparing frame extraction…", processed=0, total=0)
         saved = missing_media = short_media = failed = 0
@@ -162,6 +181,9 @@ def extract_frames(limit: int = 25) -> None:
         first_missing_path = ""
         try:
             with db() as conn:
+                settings = get_settings(conn)
+                frames_per_movie = settings["frames_per_movie"]
+                limit = settings["auto_extract_limit"]
                 rows = conn.execute("""
                   SELECT m.* FROM movies m
                   LEFT JOIN frames f ON f.movie_id=m.id
@@ -169,7 +191,7 @@ def extract_frames(limit: int = 25) -> None:
                   GROUP BY m.id
                   HAVING COUNT(f.id) < ?
                   ORDER BY RANDOM() LIMIT ?
-                """, (FRAMES_PER_MOVIE, max(1, min(200, limit)))).fetchall()
+                """, (frames_per_movie, max(1, min(200, limit)))).fetchall()
                 update_job(total=len(rows), message=f"Extracting frames from {len(rows)} movies…")
                 for index, movie in enumerate(rows, 1):
                     source = mapped_media_path(movie["file_path"])
@@ -185,7 +207,7 @@ def extract_frames(limit: int = 25) -> None:
                         update_job(processed=index, message=f"Skipped short or unknown-duration movie: {movie['title']}")
                         continue
                     existing = conn.execute("SELECT COUNT(*) FROM frames WHERE movie_id=?", (movie["id"],)).fetchone()[0]
-                    needed = max(0, FRAMES_PER_MOVIE - existing)
+                    needed = max(0, frames_per_movie - existing)
                     for _ in range(needed):
                         # Avoid the opening and closing credits; sample between 8% and 88%.
                         position = random.uniform(max(15, duration * 0.08), max(20, duration * 0.88))
@@ -214,7 +236,7 @@ def extract_frames(limit: int = 25) -> None:
             summary = (f"Extraction finished: saved {saved} stills from {len(rows)} movies; "
                        f"{missing_media} missing media paths, {short_media} short/unknown duration, {failed} FFmpeg failures.")
             if not rows:
-                summary = "No movies need stills. Scan Plex first, check FRAMES_PER_MOVIE, or verify your media paths."
+                summary = "No movies need stills. Scan Plex first, check the stills-per-movie setting, or verify your media paths."
             elif missing_media and first_missing_path:
                 summary += f" First missing path (Plex → container): {first_missing_path}. Check PLEX_PATH_PREFIX and MEDIA_PATH_PREFIX, or the /media volume mount."
             if failed and first_error:
@@ -227,6 +249,21 @@ def extract_frames(limit: int = 25) -> None:
 @app.get("/")
 def home() -> FileResponse:
     return FileResponse(APP_DIR / "static" / "index.html")
+
+
+@app.get("/api/settings")
+def read_settings() -> dict[str, int]:
+    with db() as conn:
+        return get_settings(conn)
+
+
+@app.put("/api/settings")
+def save_settings(body: SettingsBody) -> dict[str, Any]:
+    values = body.model_dump()
+    with db() as conn:
+        conn.executemany("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         values.items())
+    return {"settings": values, "message": "Settings saved."}
 
 
 @app.get("/api/health")
@@ -259,10 +296,10 @@ def start_scan(background_tasks: BackgroundTasks) -> dict[str, str]:
 
 
 @app.post("/api/extract")
-def start_extract(background_tasks: BackgroundTasks, limit: int = 25) -> dict[str, str]:
+def start_extract(background_tasks: BackgroundTasks) -> dict[str, str]:
     if _job_state["running"]:
         raise HTTPException(409, "Another background job is already running.")
-    background_tasks.add_task(extract_frames, limit)
+    background_tasks.add_task(extract_frames)
     return {"message": "Frame extraction started."}
 
 
@@ -282,9 +319,13 @@ def list_movies(q: str = "", limit: int = 100, offset: int = 0) -> dict[str, Any
 def maybe_start_auto_extraction(unused_frames: int) -> bool:
     global _last_auto_extract_at
     now = time.monotonic()
-    if unused_frames > AUTO_EXTRACT_THRESHOLD or _job_state["running"]:
+    if _job_state["running"]:
         return False
-    if now - _last_auto_extract_at < AUTO_EXTRACT_COOLDOWN_SECONDS:
+    with db() as conn:
+        settings = get_settings(conn)
+    if unused_frames > settings["auto_extract_threshold"]:
+        return False
+    if now - _last_auto_extract_at < settings["auto_extract_cooldown_seconds"]:
         return False
     if not _job_lock.acquire(blocking=False):
         return False
@@ -294,7 +335,7 @@ def maybe_start_auto_extraction(unused_frames: int) -> bool:
         _last_auto_extract_at = now
         update_job(running=True, message="Automatic extraction queued…", processed=0, total=0)
         try:
-            threading.Thread(target=extract_frames, args=(AUTO_EXTRACT_LIMIT,), daemon=True).start()
+            threading.Thread(target=extract_frames, daemon=True).start()
         except RuntimeError as exc:
             update_job(running=False, message=f"Could not start automatic extraction: {exc}")
             return False

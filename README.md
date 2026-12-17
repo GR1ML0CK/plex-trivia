@@ -76,7 +76,7 @@ Compose automatically merges `compose.override.yaml` with `compose.yaml`. The ov
 Use the TrueNAS **Custom App** workflow and specify the published container image. Configure the same settings through the app form:
 
 - Container port `8000`; publish it on a host port such as `8095`.
-- Environment variables: `PLEX_URL`, `PLEX_TOKEN`, `PLEX_PATH_PREFIX`, `MEDIA_PATH_PREFIX`, `FRAMES_PER_MOVIE`, `DATABASE_PATH`, and `FRAME_DIR`.
+- Environment variables: `PLEX_URL`, `PLEX_TOKEN`, `PLEX_PATH_PREFIX`, `MEDIA_PATH_PREFIX`, `DATABASE_PATH`, and `FRAME_DIR`. Extraction tuning is configured in the app's Settings page.
 - Persistent host dataset mounted at `/app/data`.
 - Host movie directory mounted at `/media` with read-only access.
 
@@ -89,8 +89,8 @@ The GHCR image must exist before TrueNAS can pull it. Publishing automation and 
 1. Open **Setup & Admin**.
 2. Select **Test Plex connection**. It lists movie library section IDs.
 3. Select **Scan movie library**.
-4. When the scan completes, select **Extract more stills**. Each batch processes up to 25 movies that have fewer than `FRAMES_PER_MOVIE` images.
-5. The game automatically starts a background extraction batch when the unused-still pool reaches `AUTO_EXTRACT_THRESHOLD` (default 5), subject to a 10-minute cooldown. Existing stills remain in storage and are not deleted.
+4. When the scan completes, select **Extract more stills**. Each batch processes up to the configured movies-per-batch count and brings eligible movies up to the configured stills-per-movie maximum.
+5. Configure stills per movie, auto-extraction threshold, batch size, and cooldown on the in-app **Settings** page. Defaults are 3 stills per movie, 5 unused stills before auto-extraction, 25 movies per batch, and a 10-minute cooldown. These values are saved in the persistent app database, so they survive restarts.
 
 Each still is shown once per cycle before the game starts another randomized cycle. Automatic extraction requires valid Plex-to-container media path mapping and a readable media mount. The first extraction batch may take a while; progress is visible in the admin page.
 
