@@ -156,15 +156,16 @@ class OnDemandGameplayTests(unittest.TestCase):
             ).fetchone()["id"]
             conn.execute(
                 "INSERT INTO plex_collections(collection_key,title,section_title) VALUES(?,?,?)",
-                ("1:23", "Craptastic", "Movies"),
+                ("1:/library/sections/1/all?type=2&id=23", "Craptastic", "Movies"),
             )
             conn.execute(
                 "INSERT INTO movie_collections(movie_id,collection_key) VALUES(?,?)",
-                (excluded_id, "1:23"),
+                (excluded_id, "1:/library/sections/1/all?type=2&id=23"),
             )
-        main.update_excluded_collections(main.ExcludedCollectionsBody(collection_keys=["1:23"]))
+        collection_key = "1:/library/sections/1/all?type=2&id=23"
+        main.update_excluded_collections(main.ExcludedCollectionsBody(collection_keys=[collection_key]))
         collections = main.list_collections()["items"]
-        self.assertTrue(next(item for item in collections if item["key"] == "1:23")["excluded"])
+        self.assertTrue(next(item for item in collections if item["key"] == collection_key)["excluded"])
 
         question = main.new_question()
         with main.db() as conn:
@@ -183,14 +184,13 @@ class OnDemandGameplayTests(unittest.TestCase):
     def test_distractors_prefer_matching_genre_and_nearby_year(self) -> None:
         correct = {"id": 1, "year": 2005, "genres_json": '["Sci-Fi"]'}
         candidates = [
-            {"id": 2, "title": "Nearby sci-fi", "year": 2004, "genres_json": '["Sci-Fi"]'},
-            {"id": 3, "title": "Old sci-fi", "year": 1980, "genres_json": '["Sci-Fi"]'},
-            {"id": 4, "title": "New sci-fi", "year": 2021, "genres_json": '["Sci-Fi"]'},
-            {"id": 5, "title": "Nearby drama", "year": 2007, "genres_json": '["Drama"]'},
+            {"id": 2, "title": "Nine years away", "year": 2014, "genres_json": '["Sci-Fi"]'},
+            {"id": 3, "title": "Eight years away", "year": 2013, "genres_json": '["Sci-Fi"]'},
+            {"id": 4, "title": "Nearby drama", "year": 2003, "genres_json": '["Drama"]'},
         ]
-        distractors = main.select_distractors(correct, candidates)
-        self.assertIn(2, {movie["id"] for movie in distractors})
-        self.assertEqual({movie["id"] for movie in distractors}, {2, 3, 4})
+        with patch.object(main.random, "sample", side_effect=lambda values, count: list(values)[:count]):
+            distractors = main.select_distractors(correct, candidates)
+        self.assertEqual([movie["id"] for movie in distractors], [3, 2, 4])
 
     def test_scan_imports_genres_and_collection_memberships(self) -> None:
         movie = SimpleNamespace(
@@ -203,7 +203,7 @@ class OnDemandGameplayTests(unittest.TestCase):
             thumb=None,
         )
         collection = SimpleNamespace(
-            id=23,
+            key="/library/sections/1/all?type=2&id=23",
             tag="Craptastic",
             items=lambda: [movie],
         )
@@ -231,7 +231,7 @@ class OnDemandGameplayTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(json.loads(row["genres_json"]), ["Science Fiction"])
         self.assertEqual(membership["title"], "Craptastic")
-        self.assertEqual(membership["collection_key"], "1:23")
+        self.assertEqual(membership["collection_key"], "1:/library/sections/1/all?type=2&id=23")
 
     def test_room_round_scores_correct_answers_after_countdown(self) -> None:
         room = main.create_room()

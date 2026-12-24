@@ -1,4 +1,4 @@
-# Plex Trivia (v0.2.0)
+# Plex Trivia (v0.2.1)
 
 A self-hosted movie-still trivia app for a Plex library. It imports movie metadata from Plex, generates a still on demand with FFmpeg for each question, and serves solo or local multiplayer games in a browser. Generated stills are sent directly to the browser and are not saved by the app.
 
@@ -93,7 +93,7 @@ The GHCR image must exist before TrueNAS can pull it. Publishing automation and 
 
 Each non-excluded playable movie appears once per cycle. When every eligible movie has been attempted, a new randomized cycle begins. A movie remains counted as attempted even if its file is missing or FFmpeg cannot render it, so a bad media entry won’t repeatedly stall the cycle. A new question can take a few seconds while FFmpeg seeks and extracts a still; media path mapping must be correct and files readable from the container.
 
-The admin page lists Plex collections after a library scan. Select collections to exclude their movies from both questions and answer choices; these selections are stored with the app data. Plex genres and release years are imported during the scan to prefer distractors with a matching genre and a release year within 12 years, then relax the match if the library is too small.
+The admin page lists Plex collections after a library scan. Select collections to exclude their movies from both questions and answer choices; these selections are stored with the app data. Plex genres and release years are imported during the scan to prefer distractors with a matching genre and a release year within 8 years, then relax the match if the library is too small.
 
 ## Play together
 
@@ -104,7 +104,7 @@ The admin page lists Plex collections after a library scan. Select collections t
 
 Multiplayer rooms and scores live in the running app process. They are lost when the app restarts, and the room host and players must stay connected to the same app instance on the home network. Rooms support up to 20 players. This mode uses one-second polling rather than a persistent realtime connection.
 
-## Notes and limitations in v0.2.0
+## Notes and limitations in v0.2.1
 
 - At least four eligible, non-excluded movies are required. Solo scores are local to the browser; multiplayer rooms and scores are temporary.
 - Only movies with a readable mounted path and known duration of at least 60 seconds can be selected.

@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from plexapi.server import PlexServer
 
 APP_DIR = Path(__file__).parent
+APP_VERSION = "0.2.1"
 DB_PATH = Path(os.getenv("DATABASE_PATH", "/app/data/trivia.db"))
 PLEX_URL = os.getenv("PLEX_URL", "").rstrip("/")
 PLEX_TOKEN = os.getenv("PLEX_TOKEN", "")
@@ -27,13 +28,14 @@ PLEX_MOVIE_SECTION = os.getenv("PLEX_MOVIE_SECTION", "").strip()
 PLEX_PATH_PREFIX = os.getenv("PLEX_PATH_PREFIX", "")
 MEDIA_PATH_PREFIX = os.getenv("MEDIA_PATH_PREFIX", "/media")
 
-app = FastAPI(title="Plex Trivia", version="0.2.0")
+app = FastAPI(title="Plex Trivia", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 _job_lock = threading.Lock()
 _cycle_lock = threading.Lock()
 _rooms_lock = threading.RLock()
 _rooms: dict[str, dict[str, Any]] = {}
 ROOM_ROUND_SECONDS = 30
+DISTRACTOR_YEAR_WINDOW = 8
 _job_state: dict[str, Any] = {"running": False, "message": "Idle", "processed": 0, "total": 0}
 
 
@@ -223,7 +225,7 @@ def scan_library() -> None:
             collection_memberships = []
             for section in sections:
                 for collection in section.collections():
-                    collection_key = f"{section.key}:{collection.id}"
+                    collection_key = f"{section.key}:{collection.key}"
                     collection_rows.append((collection_key, collection.tag, section.title))
                     collection_memberships.extend(
                         (str(item.ratingKey), collection_key) for item in collection.items()
@@ -331,7 +333,7 @@ def select_distractors(movie: Any, candidates: list[Any]) -> list[dict[str, Any]
             candidate,
             bool(source_genres.intersection(_genres(candidate))),
             source_year is not None and candidate["year"] is not None
-            and abs(source_year - candidate["year"]) <= 12,
+            and abs(source_year - candidate["year"]) <= DISTRACTOR_YEAR_WINDOW,
         )
         for candidate in candidates
     ]
@@ -393,7 +395,7 @@ def home() -> FileResponse:
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": "0.2.0"}
+    return {"status": "ok", "version": APP_VERSION}
 
 
 @app.get("/api/status")
