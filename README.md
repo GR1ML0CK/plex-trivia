@@ -1,6 +1,6 @@
 # Plex Trivia (v0.2.0)
 
-A self-hosted movie-still trivia app for a Plex library. It imports movie metadata from Plex, generates a still on demand with FFmpeg for each question, and serves a browser-based multiple-choice game. Generated stills are sent directly to the browser and are not saved by the app.
+A self-hosted movie-still trivia app for a Plex library. It imports movie metadata from Plex, generates a still on demand with FFmpeg for each question, and serves solo or local multiplayer games in a browser. Generated stills are sent directly to the browser and are not saved by the app.
 
 The application is **platform-independent**. It does not call TrueNAS APIs and does not require TrueNAS-specific libraries. TrueNAS is simply one supported Docker host.
 
@@ -91,14 +91,25 @@ The GHCR image must exist before TrueNAS can pull it. Publishing automation and 
 3. Select **Scan movie library**.
 4. Start a game. The app chooses a random playable movie that has not appeared in the current cycle, generates one still from its media file with FFmpeg, and returns it directly to the browser. The generated image is not written to disk.
 
-Each playable movie appears once per cycle. When every playable movie has been attempted, a new randomized cycle begins. A movie remains counted as attempted even if its file is missing or FFmpeg cannot render it, so a bad media entry won’t repeatedly stall the cycle. A new question can take a few seconds while FFmpeg seeks and extracts a still; media path mapping must be correct and files readable from the container.
+Each non-excluded playable movie appears once per cycle. When every eligible movie has been attempted, a new randomized cycle begins. A movie remains counted as attempted even if its file is missing or FFmpeg cannot render it, so a bad media entry won’t repeatedly stall the cycle. A new question can take a few seconds while FFmpeg seeks and extracts a still; media path mapping must be correct and files readable from the container.
+
+The admin page lists Plex collections after a library scan. Select collections to exclude their movies from both questions and answer choices; these selections are stored with the app data. Plex genres and release years are imported during the scan to prefer distractors with a matching genre and a release year within 12 years, then relax the match if the library is too small.
+
+## Play together
+
+1. Open the app on the TV, select **Play together**, and create a room.
+2. On each phone, open the same app address, select **Play together**, enter the room code and a player name.
+3. Start the game from the TV. The still and answer options appear on the TV; players submit their guesses on their phones.
+4. Each round accepts answers for 20 seconds, then reveals the answer and awards 100 points for each correct guess. The TV host starts the next round.
+
+Multiplayer rooms and scores live in the running app process. They are lost when the app restarts, and the room host and players must stay connected to the same app instance on the home network. Rooms support up to 20 players. This mode uses one-second polling rather than a persistent realtime connection.
 
 ## Notes and limitations in v0.2.0
 
-- Solo, multiple-choice movie-still trivia only; at least four imported movies are required.
+- At least four eligible, non-excluded movies are required. Solo scores are local to the browser; multiplayer rooms and scores are temporary.
 - Only movies with a readable mounted path and known duration of at least 60 seconds can be selected.
 - Still selection is sampled between approximately 8% and 88% of movie duration. It does not detect credits, black frames, logos, or spoilers intelligently.
-- The quiz awards 100 points per correct answer; no timer or persistent player profiles yet.
+- Solo play awards 100 points per correct answer and has no timer. Multiplayer uses timed 20-second rounds; persistent player profiles are not implemented.
 - Movie metadata and game-cycle history are stored in `/app/data`. Existing frame files and records from older versions are retained but are no longer used for gameplay.
 - The service is intended for a trusted home LAN. It has no user authentication and should not be exposed directly to the internet.
 - Media access is read-only. Plex is never modified.

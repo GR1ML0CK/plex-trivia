@@ -4,9 +4,11 @@ import base64
 import json
 import os
 import random
+import secrets
 import sqlite3
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,9 @@ app = FastAPI(title="Plex Trivia", version="0.2.0")
 app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 _job_lock = threading.Lock()
 _cycle_lock = threading.Lock()
+_rooms_lock = threading.RLock()
+_rooms: dict[str, dict[str, Any]] = {}
+ROOM_ROUND_SECONDS = 30
 _job_state: dict[str, Any] = {"running": False, "message": "Idle", "processed": 0, "total": 0}
 
 
@@ -48,6 +53,7 @@ def init_db() -> None:
           plex_rating_key TEXT UNIQUE NOT NULL,
           title TEXT NOT NULL,
           year INTEGER,
+          genres_json TEXT NOT NULL DEFAULT '[]',
           duration_ms INTEGER,
           file_path TEXT,
           thumb TEXT,
@@ -101,7 +107,26 @@ def init_db() -> None:
           answered INTEGER NOT NULL DEFAULT 0,
           created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS plex_collections (
+          collection_key TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          section_title TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS movie_collections (
+          movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+          collection_key TEXT NOT NULL,
+          PRIMARY KEY(movie_id,collection_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_movie_collections_collection
+          ON movie_collections(collection_key);
+        CREATE TABLE IF NOT EXISTS excluded_collections (
+          collection_key TEXT PRIMARY KEY,
+          title TEXT NOT NULL
+        );
         """)
+        movie_columns = {row["name"] for row in conn.execute("PRAGMA table_info(movies)")}
+        if "genres_json" not in movie_columns:
+            conn.execute("ALTER TABLE movies ADD COLUMN genres_json TEXT NOT NULL DEFAULT '[]'")
 
 
 @app.on_event("startup")
@@ -112,6 +137,22 @@ def startup() -> None:
 class AnswerBody(BaseModel):
     question_id: str
     movie_id: int
+
+
+class RoomJoinBody(BaseModel):
+    name: str
+
+
+class RoomActionBody(BaseModel):
+    token: str
+
+
+class RoomAnswerBody(RoomActionBody):
+    movie_id: int
+
+
+class ExcludedCollectionsBody(BaseModel):
+    collection_keys: list[str]
 
 
 def plex_connection() -> PlexServer:
@@ -160,14 +201,51 @@ def scan_library() -> None:
                         file_path = movie.media[0].parts[0].file
                     except Exception:
                         pass
-                    conn.execute("""INSERT INTO movies(plex_rating_key,title,year,duration_ms,file_path,thumb)
-                      VALUES(?,?,?,?,?,?) ON CONFLICT(plex_rating_key) DO UPDATE SET
-                      title=excluded.title, year=excluded.year, duration_ms=excluded.duration_ms,
+                    genres = set()
+                    for genre in getattr(movie, "genres", []):
+                        tag = getattr(genre, "tag", None) or getattr(genre, "title", None)
+                        if tag is None and isinstance(genre, str):
+                            tag = genre
+                        if tag and str(tag).strip():
+                            genres.add(str(tag).strip())
+                    conn.execute("""INSERT INTO movies(plex_rating_key,title,year,genres_json,duration_ms,file_path,thumb)
+                      VALUES(?,?,?,?,?,?,?) ON CONFLICT(plex_rating_key) DO UPDATE SET
+                      title=excluded.title, year=excluded.year, genres_json=excluded.genres_json,
+                      duration_ms=excluded.duration_ms,
                       file_path=excluded.file_path, thumb=excluded.thumb""",
-                      (str(movie.ratingKey), movie.title, movie.year, movie.duration, file_path, movie.thumb))
+                      (str(movie.ratingKey), movie.title, movie.year, json.dumps(sorted(genres)),
+                       movie.duration, file_path, movie.thumb))
                     if index % 50 == 0:
                         update_job(processed=index, message=f"Imported {index} of {len(movies)} movies…")
-            update_job(running=False, processed=len(movies), total=len(movies), message=f"Imported {len(movies)} movies from Plex.")
+
+            update_job(processed=len(movies), message="Importing Plex collections…")
+            collection_rows = []
+            collection_memberships = []
+            for section in sections:
+                for collection in section.collections():
+                    collection_key = f"{section.key}:{collection.id}"
+                    collection_rows.append((collection_key, collection.tag, section.title))
+                    collection_memberships.extend(
+                        (str(item.ratingKey), collection_key) for item in collection.items()
+                    )
+            with db() as conn:
+                movie_ids = {
+                    row["plex_rating_key"]: row["id"]
+                    for row in conn.execute("SELECT id,plex_rating_key FROM movies")
+                }
+                conn.execute("DELETE FROM movie_collections")
+                conn.execute("DELETE FROM plex_collections")
+                conn.executemany(
+                    "INSERT INTO plex_collections(collection_key,title,section_title) VALUES(?,?,?)",
+                    collection_rows,
+                )
+                conn.executemany(
+                    "INSERT OR IGNORE INTO movie_collections(movie_id,collection_key) VALUES(?,?)",
+                    ((movie_ids[rating_key], key) for rating_key, key in collection_memberships
+                     if rating_key in movie_ids),
+                )
+            update_job(running=False, processed=len(movies), total=len(movies),
+                       message=f"Imported {len(movies)} movies and {len(collection_rows)} collections from Plex.")
         except Exception as exc:
             update_job(running=False, message=f"Scan failed: {exc}")
 
@@ -178,38 +256,103 @@ def claim_movie() -> tuple[dict[str, Any], list[dict[str, Any]], int]:
         conn.execute("BEGIN IMMEDIATE")
         # Recover reservations left behind by a killed worker.
         conn.execute("DELETE FROM cycle_movies WHERE status='reserved' AND reserved_at < datetime('now','-5 minutes')")
-        eligible_count = conn.execute("""SELECT COUNT(*) FROM movies
-          WHERE file_path IS NOT NULL AND duration_ms >= 60000""").fetchone()[0]
+        eligible_count = conn.execute("""SELECT COUNT(*) FROM movies m
+          WHERE m.file_path IS NOT NULL AND m.duration_ms >= 60000
+            AND NOT EXISTS (
+              SELECT 1 FROM movie_collections mc
+              JOIN excluded_collections ec ON ec.collection_key=mc.collection_key
+              WHERE mc.movie_id=m.id
+            )""").fetchone()[0]
         if eligible_count < 4:
-            raise HTTPException(409, "At least four movies with readable paths and a known duration of 60 seconds or more are required.")
+            raise HTTPException(409, "At least four non-excluded movies with readable paths and a known duration of 60 seconds or more are required.")
 
         cycle = conn.execute("SELECT cycle_number FROM game_cycle WHERE id=1").fetchone()[0]
         def next_candidate() -> sqlite3.Row | None:
             return conn.execute("""SELECT m.* FROM movies m
               WHERE m.file_path IS NOT NULL AND m.duration_ms >= 60000
+                AND NOT EXISTS (
+                  SELECT 1 FROM movie_collections mc
+                  JOIN excluded_collections ec ON ec.collection_key=mc.collection_key
+                  WHERE mc.movie_id=m.id
+                )
                 AND NOT EXISTS (SELECT 1 FROM cycle_movies c WHERE c.cycle_number=? AND c.movie_id=m.id)
               ORDER BY RANDOM() LIMIT 1""", (cycle,)).fetchone()
 
         movie = next_candidate()
         if movie is None:
-            in_flight = conn.execute("SELECT COUNT(*) FROM cycle_movies WHERE cycle_number=? AND status='reserved'", (cycle,)).fetchone()[0]
+            in_flight = conn.execute("""SELECT COUNT(*) FROM cycle_movies c
+              JOIN movies m ON m.id=c.movie_id
+              WHERE c.cycle_number=? AND c.status='reserved'
+                AND NOT EXISTS (
+                  SELECT 1 FROM movie_collections mc
+                  JOIN excluded_collections ec ON ec.collection_key=mc.collection_key
+                  WHERE mc.movie_id=m.id
+                )""", (cycle,)).fetchone()[0]
             if in_flight:
                 raise HTTPException(409, "All remaining movies in this cycle are currently being prepared. Try again in a moment.")
             cycle += 1
             conn.execute("UPDATE game_cycle SET cycle_number=? WHERE id=1", (cycle,))
             movie = next_candidate()
         if movie is None:
-            raise HTTPException(409, "No eligible movies are available. Scan Plex and verify media paths and movie durations.")
+            raise HTTPException(409, "No non-excluded playable movies are available. Scan Plex, review collection exclusions, and verify media paths and durations.")
 
-        distractors = conn.execute("SELECT id,title,year FROM movies WHERE id != ? ORDER BY RANDOM() LIMIT 3", (movie["id"],)).fetchall()
+        candidates = conn.execute("""SELECT m.id,m.title,m.year,m.genres_json FROM movies m
+          WHERE m.id != ? AND NOT EXISTS (
+            SELECT 1 FROM movie_collections mc
+            JOIN excluded_collections ec ON ec.collection_key=mc.collection_key
+            WHERE mc.movie_id=m.id
+          )""", (movie["id"],)).fetchall()
+        distractors = select_distractors(movie, candidates)
         if len(distractors) < 3:
-            raise HTTPException(409, "At least four imported movies are required to play multiple-choice trivia.")
+            raise HTTPException(409, "At least four non-excluded imported movies are required to play multiple-choice trivia.")
         conn.execute("INSERT INTO cycle_movies(cycle_number,movie_id,status,reserved_at) VALUES(?,?,'reserved',CURRENT_TIMESTAMP)",
                      (cycle, movie["id"]))
         choices = [{"id": movie["id"], "title": movie["title"], "year": movie["year"]}]
         choices.extend(dict(row) for row in distractors)
         random.shuffle(choices)
         return dict(movie), choices, cycle
+
+
+def _genres(movie: Any) -> set[str]:
+    try:
+        values = json.loads(movie["genres_json"] or "[]")
+    except (TypeError, json.JSONDecodeError):
+        return set()
+    if not isinstance(values, list):
+        return set()
+    return {str(value).strip().casefold() for value in values if str(value).strip()}
+
+
+def select_distractors(movie: Any, candidates: list[Any]) -> list[dict[str, Any]]:
+    source_genres = _genres(movie)
+    source_year = movie["year"]
+    matches = [
+        (
+            candidate,
+            bool(source_genres.intersection(_genres(candidate))),
+            source_year is not None and candidate["year"] is not None
+            and abs(source_year - candidate["year"]) <= 12,
+        )
+        for candidate in candidates
+    ]
+    pools = [
+        [candidate for candidate, same_genre, nearby in matches if same_genre and nearby],
+        [candidate for candidate, same_genre, _ in matches if same_genre],
+        [candidate for candidate, _, nearby in matches if nearby],
+        [candidate for candidate, _, _ in matches],
+    ]
+    selected: list[Any] = []
+    selected_ids: set[int] = set()
+    for pool in pools:
+        remaining = [candidate for candidate in pool if candidate["id"] not in selected_ids]
+        take = min(3 - len(selected), len(remaining))
+        if take:
+            chosen = random.sample(remaining, take)
+            selected.extend(chosen)
+            selected_ids.update(candidate["id"] for candidate in chosen)
+        if len(selected) == 3:
+            break
+    return [{"id": row["id"], "title": row["title"], "year": row["year"]} for row in selected]
 
 
 def mark_movie_attempted(cycle: int, movie_id: int) -> None:
@@ -257,10 +400,66 @@ def health() -> dict[str, str]:
 def status() -> dict[str, Any]:
     with db() as conn:
         movies = conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0]
-        eligible = conn.execute("SELECT COUNT(*) FROM movies WHERE file_path IS NOT NULL AND duration_ms >= 60000").fetchone()[0]
+        eligible = conn.execute("""SELECT COUNT(*) FROM movies m
+          WHERE m.file_path IS NOT NULL AND m.duration_ms >= 60000
+            AND NOT EXISTS (
+              SELECT 1 FROM movie_collections mc
+              JOIN excluded_collections ec ON ec.collection_key=mc.collection_key
+              WHERE mc.movie_id=m.id
+            )""").fetchone()[0]
         cycle = conn.execute("SELECT cycle_number FROM game_cycle WHERE id=1").fetchone()
     return {"plex_configured": bool(PLEX_URL and PLEX_TOKEN and "REPLACE_WITH" not in PLEX_TOKEN and "YOUR_PLEX" not in PLEX_TOKEN),
             "movies": movies, "eligible_movies": eligible, "cycle": cycle[0] if cycle else 1, "job": dict(_job_state)}
+
+
+@app.get("/api/collections")
+def list_collections() -> dict[str, Any]:
+    with db() as conn:
+        available = conn.execute(
+            "SELECT collection_key,title,section_title FROM plex_collections ORDER BY title COLLATE NOCASE"
+        ).fetchall()
+        excluded = conn.execute(
+            "SELECT collection_key,title FROM excluded_collections ORDER BY title COLLATE NOCASE"
+        ).fetchall()
+    available_keys = {row["collection_key"] for row in available}
+    excluded_keys = {row["collection_key"] for row in excluded}
+    items = [
+        {"key": row["collection_key"], "title": row["title"], "section": row["section_title"],
+         "excluded": row["collection_key"] in excluded_keys, "available": True}
+        for row in available
+    ]
+    items.extend(
+        {"key": row["collection_key"], "title": row["title"], "section": "",
+         "excluded": True, "available": False}
+        for row in excluded if row["collection_key"] not in available_keys
+    )
+    return {"items": items}
+
+
+@app.put("/api/collections/excluded")
+def update_excluded_collections(body: ExcludedCollectionsBody) -> dict[str, Any]:
+    requested = set(body.collection_keys)
+    with _cycle_lock, db() as conn:
+        available = {
+            row["collection_key"]: row["title"]
+            for row in conn.execute("SELECT collection_key,title FROM plex_collections")
+        }
+        configured = {
+            row["collection_key"]: row["title"]
+            for row in conn.execute("SELECT collection_key,title FROM excluded_collections")
+        }
+        titles = {**configured, **available}
+        unknown = requested - titles.keys()
+        if unknown:
+            raise HTTPException(422, "Refresh the Plex library before selecting unknown collections.")
+        if requested != configured.keys():
+            conn.execute("DELETE FROM excluded_collections")
+            conn.executemany(
+                "INSERT INTO excluded_collections(collection_key,title) VALUES(?,?)",
+                ((key, titles[key]) for key in requested),
+            )
+            conn.execute("UPDATE game_cycle SET cycle_number=cycle_number+1 WHERE id=1")
+    return {"excluded": len(requested)}
 
 
 @app.get("/api/plex/test")
@@ -286,7 +485,12 @@ def list_movies(q: str = "", limit: int = 100, offset: int = 0) -> dict[str, Any
         params: tuple[Any, ...] = (f"%{q}%",) if q else ()
         total = conn.execute(f"SELECT COUNT(*) FROM movies {where}", params).fetchone()[0]
         rows = conn.execute(f"""SELECT m.id,m.title,m.year,
-          CASE WHEN m.file_path IS NOT NULL AND m.duration_ms >= 60000 THEN 1 ELSE 0 END AS playable
+          CASE WHEN m.file_path IS NOT NULL AND m.duration_ms >= 60000 THEN 1 ELSE 0 END AS playable,
+          CASE WHEN EXISTS (
+            SELECT 1 FROM movie_collections mc
+            JOIN excluded_collections ec ON ec.collection_key=mc.collection_key
+            WHERE mc.movie_id=m.id
+          ) THEN 1 ELSE 0 END AS excluded
           FROM movies m {where} ORDER BY m.title LIMIT ? OFFSET ?""", (*params, limit, offset)).fetchall()
     return {"total": total, "items": [dict(row) for row in rows]}
 
@@ -344,3 +548,196 @@ def answer(body: AnswerBody) -> dict[str, Any]:
             correct_id = row["movie_id"]
         return {"correct": int(body.movie_id) == correct_id,
                 "correct_movie": title + (f" ({year})" if year else "")}
+
+
+def _room_or_404(code: str) -> dict[str, Any]:
+    room = _rooms.get(code.upper())
+    if not room:
+        raise HTTPException(404, "Room not found. Check the code or create a new room.")
+    return room
+
+
+def _check_host(room: dict[str, Any], token: str) -> None:
+    if not secrets.compare_digest(room["host_token"], token):
+        raise HTTPException(403, "Only the TV host can control this room.")
+
+
+def _close_room_round(room: dict[str, Any]) -> None:
+    if room["phase"] != "question" or time.time() < room["deadline"]:
+        return
+    for player in room["players"].values():
+        if player["answer"] == room["correct_movie_id"]:
+            player["score"] += 100
+    room["phase"] = "reveal"
+
+
+def _start_room_round(code: str, token: str) -> dict[str, str]:
+    with _rooms_lock:
+        room = _room_or_404(code)
+        _check_host(room, token)
+        if room["phase"] not in ("lobby", "reveal"):
+            raise HTTPException(409, "The current round must finish before another can start.")
+        previous_phase = room["phase"]
+        room["phase"] = "preparing"
+
+    try:
+        question = new_question()
+        correct_movie_id = _question_answer_id(question["question_id"])
+    except Exception:
+        with _rooms_lock:
+            room = _rooms.get(code.upper())
+            if room and room["phase"] == "preparing":
+                room["phase"] = previous_phase
+        raise
+
+    with _rooms_lock:
+        room = _room_or_404(code)
+        room["round"] += 1
+        room["question"] = question
+        room["correct_movie_id"] = correct_movie_id
+        room["deadline"] = time.time() + ROOM_ROUND_SECONDS
+        for player in room["players"].values():
+            player["answer"] = None
+        room["phase"] = "question"
+        room["updated_at"] = time.time()
+    return {"phase": "question", "message": f"Question {room['round']} is live."}
+
+
+def _question_answer_id(question_id: str) -> int:
+    with db() as conn:
+        row = conn.execute("SELECT movie_id FROM game_questions WHERE id=?", (question_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Question not found.")
+    return row["movie_id"]
+
+
+@app.post("/api/rooms")
+def create_room() -> dict[str, str]:
+    with _rooms_lock:
+        now = time.time()
+        for code in [key for key, room in _rooms.items() if now - room["updated_at"] > 4 * 60 * 60]:
+            del _rooms[code]
+        code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(5))
+        while code in _rooms:
+            code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(5))
+        host_token = uuid.uuid4().hex
+        _rooms[code] = {
+            "host_token": host_token,
+            "phase": "lobby",
+            "round": 0,
+            "question": None,
+            "correct_movie_id": None,
+            "deadline": None,
+            "players": {},
+            "updated_at": now,
+        }
+    return {"room_code": code, "token": host_token}
+
+
+@app.post("/api/rooms/{code}/join")
+def join_room(code: str, body: RoomJoinBody) -> dict[str, str]:
+    name = body.name.strip()
+    if not name or len(name) > 24:
+        raise HTTPException(422, "Player names must be between 1 and 24 characters.")
+    with _rooms_lock:
+        room = _room_or_404(code)
+        if room["phase"] != "lobby":
+            raise HTTPException(409, "This game has already started. Join the next room.")
+        if len(room["players"]) >= 20:
+            raise HTTPException(409, "This room is full (maximum 20 players).")
+        if any(player["name"].casefold() == name.casefold() for player in room["players"].values()):
+            raise HTTPException(409, "That player name is already in use in this room.")
+        token = uuid.uuid4().hex
+        room["players"][token] = {"name": name, "score": 0, "answer": None}
+        room["updated_at"] = time.time()
+    return {"room_code": code.upper(), "token": token}
+
+
+@app.get("/api/rooms/{code}/state")
+def room_state(code: str, token: str) -> dict[str, Any]:
+    with _rooms_lock:
+        room = _room_or_404(code)
+        is_host = secrets.compare_digest(room["host_token"], token)
+        player = room["players"].get(token)
+        if not is_host and player is None:
+            raise HTTPException(403, "This device is not connected to the room.")
+        _close_room_round(room)
+        room["updated_at"] = time.time()
+        question = room["question"]
+        is_revealed = room["phase"] == "reveal"
+        players = []
+        for item in room["players"].values():
+            result = {"name": item["name"], "score": item["score"]}
+            if is_revealed:
+                result["correct"] = item["answer"] == room["correct_movie_id"]
+                result["answered"] = item["answer"] is not None
+            players.append(result)
+        state = {
+            "room_code": code.upper(),
+            "role": "host" if is_host else "player",
+            "phase": room["phase"],
+            "round": room["round"],
+            "players": players,
+            "answered_count": sum(p["answer"] is not None for p in room["players"].values()),
+            "player_answered": bool(player and player["answer"] is not None),
+            "player_correct": (player["answer"] == room["correct_movie_id"])
+                              if player and is_revealed else None,
+            "seconds_left": max(0, int(room["deadline"] - time.time() + 0.999)) if room["deadline"] else 0,
+            "question": None,
+            "correct_movie": None,
+        }
+        if question:
+            state["question"] = {
+                "choices": question["choices"],
+            }
+        if is_revealed and room["correct_movie_id"] is not None:
+            correct_choice = next(choice for choice in question["choices"]
+                                  if choice["id"] == room["correct_movie_id"])
+            state["correct_movie"] = correct_choice["label"]
+    return state
+
+
+@app.get("/api/rooms/{code}/image")
+def room_question_image(code: str, token: str) -> dict[str, str]:
+    with _rooms_lock:
+        room = _room_or_404(code)
+        if not secrets.compare_digest(room["host_token"], token) and token not in room["players"]:
+            raise HTTPException(403, "This device is not connected to the room.")
+        if not room["question"]:
+            raise HTTPException(404, "There is no question image yet.")
+        return {"image": room["question"]["image"]}
+
+
+@app.post("/api/rooms/{code}/start")
+def start_room(code: str, body: RoomActionBody) -> dict[str, str]:
+    with _rooms_lock:
+        room = _room_or_404(code)
+        _check_host(room, body.token)
+        if room["phase"] != "lobby":
+            raise HTTPException(409, "The game has already started.")
+    return _start_room_round(code, body.token)
+
+
+@app.post("/api/rooms/{code}/next")
+def next_room_question(code: str, body: RoomActionBody) -> dict[str, str]:
+    return _start_room_round(code, body.token)
+
+
+@app.post("/api/rooms/{code}/answer")
+def submit_room_answer(code: str, body: RoomAnswerBody) -> dict[str, str]:
+    with _rooms_lock:
+        room = _room_or_404(code)
+        player = room["players"].get(body.token)
+        if player is None:
+            raise HTTPException(403, "Only joined players can answer.")
+        _close_room_round(room)
+        if room["phase"] != "question":
+            raise HTTPException(409, "This question is no longer accepting answers.")
+        if player["answer"] is not None:
+            raise HTTPException(409, "Your answer has already been submitted.")
+        valid_choices = {choice["id"] for choice in room["question"]["choices"]}
+        if body.movie_id not in valid_choices:
+            raise HTTPException(422, "Choose one of the answers shown for this question.")
+        player["answer"] = body.movie_id
+        room["updated_at"] = time.time()
+    return {"message": "Answer submitted."}

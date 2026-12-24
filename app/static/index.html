@@ -1,46 +1,614 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Plex Trivia</title>
 <style>
-:root{color-scheme:dark;--bg:#10131b;--panel:#191f2b;--panel2:#242d3d;--muted:#aab4c5;--accent:#8bb8ff;--good:#49c68b;--bad:#f07878}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top,#202b40 0,#10131b 55%);color:#f5f7fb;font:16px/1.5 system-ui,Segoe UI,sans-serif;min-height:100vh}header{display:flex;align-items:center;justify-content:space-between;padding:20px 4vw;border-bottom:1px solid #ffffff18}h1{font-size:clamp(24px,3vw,38px);margin:0;letter-spacing:-1px}h2{margin:0 0 12px}button{border:0;border-radius:10px;padding:12px 18px;background:var(--accent);color:#101725;font-weight:700;cursor:pointer;font-size:15px}button:disabled{opacity:.45;cursor:not-allowed}.ghost{background:var(--panel2);color:#f5f7fb}.wrap{max-width:1200px;margin:auto;padding:28px 4vw}.tabs{display:flex;gap:8px;margin-bottom:22px}.tab{background:var(--panel);color:#fff}.tab.active{background:var(--accent);color:#101725}.panel{background:#191f2beF;border:1px solid #ffffff18;border-radius:18px;padding:24px;box-shadow:0 18px 60px #0003}.hidden{display:none}.muted{color:var(--muted)}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:18px 0}.stat{background:var(--panel2);padding:16px;border-radius:12px}.stat strong{display:block;font-size:28px}.actions{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}.status{padding:12px 14px;background:#111722;border-radius:10px;color:var(--muted);margin-top:14px}.game-head{display:flex;justify-content:space-between;gap:15px;align-items:center}.still{width:100%;max-height:65vh;object-fit:contain;background:#080a0e;border-radius:12px;margin:18px 0}.choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.choice{background:var(--panel2);color:white;text-align:left;min-height:64px;border:1px solid #ffffff18}.choice:hover{border-color:var(--accent)}.choice.correct{background:#164b38;border-color:var(--good)}.choice.wrong{background:#52272b;border-color:var(--bad)}.feedback{font-size:20px;font-weight:700;margin:18px 0}.movie-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px;margin-top:18px}.movie{background:var(--panel2);padding:12px;border-radius:10px}.progress{height:7px;background:#30394a;border-radius:10px;overflow:hidden;margin-top:12px}.progress>div{height:100%;background:var(--accent);width:0;transition:width .2s}@media(max-width:650px){.stats{grid-template-columns:1fr}.choices{grid-template-columns:1fr}.panel{padding:17px}.game-head{align-items:flex-start;flex-direction:column}}
+:root {
+  color-scheme: dark;
+  --bg: #0c1018;
+  --panel: #151c29;
+  --panel-raised: #1d2737;
+  --muted: #a4afc2;
+  --accent: #9dc2ff;
+  --accent-strong: #75a8ff;
+  --good: #62d6a0;
+  --bad: #ff858b;
+  --line: #ffffff19;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+  color: #f5f7fb;
+  background: radial-gradient(ellipse at 50% -20%, #263753 0, var(--bg) 62%);
+  font-size: 16px;
+  line-height: 1.5;
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px max(5vw, env(safe-area-inset-left));
+  border-bottom: 1px solid var(--line);
+  background: #0c1018b8;
+}
+h1 { margin: 0; font-size: clamp(24px, 3vw, 36px); letter-spacing: -1px; }
+h2 { margin: 0 0 8px; font-size: clamp(21px, 2.2vw, 28px); letter-spacing: -.4px; }
+button, input { font: inherit; }
+button {
+  min-height: 48px;
+  padding: 12px 18px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: var(--accent);
+  color: #111a28;
+  font-weight: 750;
+  cursor: pointer;
+  transition: background-color .15s ease, border-color .15s ease, transform .15s ease;
+}
+button:hover:not(:disabled) { background: var(--accent-strong); }
+button:active:not(:disabled) { transform: scale(.98); }
+button:focus-visible, input:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+button:disabled { opacity: .48; cursor: not-allowed; }
+.ghost, .tab { background: var(--panel-raised); color: #f5f7fb; }
+.ghost:hover:not(:disabled), .tab:hover:not(:disabled) { background: #2a3850; }
+.wrap { width: min(100% - 40px, 1160px); margin: 0 auto; padding: 28px 0 48px; }
+.tabs {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 20px;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: #111722;
+}
+.tab { flex: 1; border-radius: 10px; }
+.tab.active { background: var(--accent); color: #111a28; }
+.panel {
+  padding: clamp(20px, 3vw, 32px);
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: linear-gradient(145deg, #1a2332f5, #131a26f5);
+  box-shadow: 0 24px 70px #0004;
+}
+.hidden { display: none; }
+.muted { color: var(--muted); }
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 20px 0; }
+.stat { min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel-raised); }
+.stat strong { display: block; font-size: 28px; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0 4px; }
+.status { margin-top: 16px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: #101621; color: var(--muted); }
+.game-head { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+#score { font-size: 18px; }
+#round { margin-top: 3px; }
+.still {
+  display: block;
+  width: 100%;
+  max-height: 58vh;
+  margin: 22px 0 18px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: #080a0e;
+  object-fit: contain;
+}
+.choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.choice {
+  min-height: 68px;
+  padding: 16px 18px;
+  border-color: var(--line);
+  background: var(--panel-raised);
+  color: #f5f7fb;
+  text-align: left;
+  font-size: 17px;
+}
+.choice:hover:not(:disabled) { border-color: var(--accent); background: #26344a; }
+.choice.correct { border-color: var(--good); background: #164b38; }
+.choice.wrong { border-color: var(--bad); background: #52272b; }
+.feedback { margin: 18px 0; font-size: 20px; font-weight: 750; }
+.movie-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 10px; margin-top: 18px; }
+.movie { padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-raised); }
+.progress { height: 8px; margin-top: 12px; overflow: hidden; border-radius: 10px; background: #30394a; }
+.progress > div { width: 0; height: 100%; background: var(--accent); transition: width .2s; }
+#search { width: 100%; min-height: 48px; padding: 12px 14px; border: 1px solid #44506a; border-radius: 11px; background: #101722; color: white; }
+@media (max-width: 640px) {
+  header { padding: 14px 20px; }
+  header > .muted { max-width: 120px; text-align: right; font-size: 12px; }
+  .wrap { width: min(100% - 28px, 560px); padding: 18px 0 max(28px, env(safe-area-inset-bottom)); }
+  .tabs { gap: 5px; margin-bottom: 14px; }
+  .tab { min-height: 46px; padding: 10px 6px; font-size: 14px; }
+  .panel { padding: 18px; border-radius: 18px; }
+  .game-head { align-items: flex-start; flex-direction: column; gap: 14px; }
+  .stats { grid-template-columns: 1fr; gap: 9px; }
+  .stat { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; }
+  .stat strong { font-size: 22px !important; }
+  .choices { grid-template-columns: 1fr; gap: 9px; }
+  .choice { min-height: 58px; }
+  .still { max-height: 38vh; margin: 16px 0 14px; }
+  .actions > button { flex: 1 1 145px; }
+}
+@media (min-width: 1200px) and (min-height: 700px) {
+  body { font-size: 20px; }
+  header { padding-top: 24px; padding-bottom: 24px; }
+  .wrap { width: min(100% - 9vw, 1500px); padding-top: 38px; }
+  .tabs { max-width: 760px; margin-bottom: 24px; }
+  .panel { padding: clamp(32px, 4vw, 56px); border-radius: 28px; }
+  .still { max-height: 52vh; }
+  .choice { min-height: 88px; padding: 20px 24px; font-size: 22px; }
+  #score { font-size: 24px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
+}
+.join-form { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; align-items: end; margin-top: 20px; }
+.join-form label { display: grid; gap: 6px; color: var(--muted); font-size: 14px; }
+.join-form input { width: 100%; min-height: 48px; padding: 10px 12px; border: 1px solid #44506a; border-radius: 11px; background: #101722; color: white; }
+.room-code { margin: 18px 0; padding: 18px; border: 1px solid var(--line); border-radius: 16px; background: #101621; text-align: center; }
+.room-code strong { display: block; font-size: clamp(36px, 8vw, 64px); letter-spacing: .14em; }
+.room-still { display: block; width: 100%; max-height: 54vh; margin: 20px 0; border-radius: 16px; object-fit: contain; background: #080a0e; }
+.room-roster { display: grid; gap: 8px; padding: 0; list-style: none; }
+.room-roster li { display: flex; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel-raised); }
+.room-timer { font-size: clamp(28px, 5vw, 42px); font-weight: 800; font-variant-numeric: tabular-nums; }
+.collection-list { display: grid; gap: 8px; margin-top: 14px; }
+.collection-option { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-raised); }
+.collection-option input { width: 22px; height: 22px; accent-color: var(--accent-strong); }
+.collection-option span { flex: 1; }
+.collection-option small { display: block; color: var(--muted); }
+@media (max-width: 640px) {
+  .join-form { grid-template-columns: 1fr; }
+  .join-form button { width: 100%; }
+}
 </style>
 </head>
 <body>
 <header><h1>🎬 Plex Trivia</h1><span class="muted">Local movie collection edition · v0.2</span></header>
 <main class="wrap">
-<nav class="tabs"><button class="tab active" data-tab="play">Play</button><button class="tab" data-tab="library">Library</button><button class="tab" data-tab="admin">Setup & Admin</button></nav>
+<nav class="tabs"><button class="tab active" data-tab="play">Play</button><button class="tab" data-tab="together">Play together</button><button class="tab" data-tab="library">Library</button><button class="tab" data-tab="admin">Setup & Admin</button></nav>
 <section id="play" class="panel">
  <div class="game-head"><div><h2>Guess the Movie</h2><div class="muted">Identify the film from a frame in your Plex collection.</div></div><div><strong id="score">Score: 0</strong><div class="muted" id="round">Ready when you are</div></div></div>
  <div id="game-empty" class="status">First, connect to Plex and scan your movie library in Setup & Admin. Each question generates one still on demand.</div>
  <div id="question-area" class="hidden"><img id="still" class="still" alt="Movie still"><div class="choices" id="choices"></div><div id="feedback" class="feedback"></div><button id="next" class="hidden">Next question →</button></div>
  <div class="actions"><button id="start">Start game</button><button class="ghost" id="reset">Reset score</button></div>
 </section>
+<section id="together" class="panel hidden">
+ <div id="room-setup">
+  <h2>Play together</h2>
+  <p class="muted">Put the TV on the host screen, then let everyone join from their phone with the room code. Keep devices on the same home network.</p>
+  <div class="actions"><button id="create-room">Create a room on this device</button></div>
+  <form class="join-form" id="join-room-form">
+   <label>Room code<input id="join-code" maxlength="5" autocomplete="off" autocapitalize="characters" placeholder="ABCDE" required></label>
+   <label>Your name<input id="join-name" maxlength="24" autocomplete="nickname" placeholder="Player name" required></label>
+   <button type="submit">Join room</button>
+  </form>
+  <div class="status hidden" id="room-status" role="status"></div>
+ </div>
+ <div id="room-view" class="hidden"></div>
+</section>
 <section id="library" class="panel hidden"><h2>Your imported movies</h2><p class="muted">Movies imported from Plex and available to play. Each playable movie appears once per cycle.</p><input id="search" placeholder="Search movies…" style="width:100%;padding:12px;border-radius:9px;border:1px solid #44506a;background:#101722;color:white"><div id="movie-list" class="movie-list"></div></section>
 <section id="admin" class="panel hidden"><h2>Setup & Admin</h2><p class="muted">Plex credentials and media path mappings are configured in your container settings. This page tests the connection and imports library metadata.</p>
  <div class="stats"><div class="stat"><span class="muted">Imported movies</span><strong id="movie-count">—</strong></div><div class="stat"><span class="muted">Playable movies</span><strong id="playable-count">—</strong></div><div class="stat"><span class="muted">Plex connection</span><strong id="plex-state" style="font-size:19px">—</strong></div></div>
  <div class="actions"><button id="test-plex">Test Plex connection</button><button id="scan">Scan movie library</button></div>
  <div class="status" id="job-status">Loading status…</div><div class="progress"><div id="progress-bar"></div></div>
+ <div style="margin-top:30px;padding-top:24px;border-top:1px solid var(--line)">
+  <h2>Excluded Plex collections</h2>
+  <p class="muted">Movies in selected collections won't be used as questions or answer choices. Scan your Plex library to load its collections.</p>
+  <div class="collection-list" id="collection-list"></div>
+  <div class="status" id="collection-status" role="status">Loading Plex collections…</div>
+  <div class="actions"><button id="save-exclusions">Save excluded collections</button></div>
+ </div>
  <p class="muted" style="margin-top:24px;font-size:13px">Stills are generated on demand from your read-only media mount and are sent directly to your browser; the app does not save generated stills.</p>
  <p class="muted" style="margin-top:8px;font-size:13px">This service is intended for a trusted home LAN. Do not expose it directly to the internet. Plex tokens are kept in the container environment and are not displayed in the UI.</p>
 </section>
 </main>
 <script>
-const $=id=>document.getElementById(id);let score=0,round=0,current=null,answered=false;
-async function api(path,options={}){const r=await fetch(path,{headers:{'Content-Type':'application/json'},...options});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.detail||r.statusText);return d}
-function showTab(name){document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));['play','library','admin'].forEach(id=>$(id).classList.toggle('hidden',id!==name));if(name==='admin')refreshStatus();if(name==='library')loadMovies()}
-document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
-async function newQuestion(){answered=false;$('feedback').textContent='';$('next').classList.add('hidden');$('choices').innerHTML='';$('start').disabled=true;$('next').disabled=true;$('game-empty').textContent='Preparing a still from the next movie…';$('game-empty').classList.remove('hidden');$('question-area').classList.add('hidden');try{current=await api('/api/question',{method:'POST'});$('game-empty').classList.add('hidden');$('question-area').classList.remove('hidden');$('still').src=current.image;$('round').textContent='Question '+(round+1);current.choices.forEach(c=>{const b=document.createElement('button');b.className='choice';b.textContent=c.label;b.onclick=()=>submitAnswer(c.id,b);$('choices').appendChild(b)});}catch(e){$('game-empty').textContent=e.message;$('game-empty').classList.remove('hidden');$('question-area').classList.add('hidden')}finally{$('start').disabled=false;$('next').disabled=false}}
-async function submitAnswer(id,button){if(answered)return;answered=true;document.querySelectorAll('.choice').forEach(b=>b.disabled=true);try{const result=await api('/api/answer',{method:'POST',body:JSON.stringify({question_id:current.question_id,movie_id:id})});if(result.correct){score+=100;$('feedback').textContent='✓ Correct! '+result.correct_movie;$('feedback').style.color='var(--good)';button.classList.add('correct')}else{$('feedback').textContent='✕ Not quite. The answer was '+result.correct_movie;$('feedback').style.color='var(--bad)';button.classList.add('wrong');}$('score').textContent='Score: '+score;round++;$('round').textContent='Completed '+round+' questions';$('next').classList.remove('hidden')}catch(e){$('feedback').textContent=e.message}}
-$('start').onclick=()=>{if(round===0)score=0;newQuestion()};$('next').onclick=newQuestion;$('reset').onclick=()=>{score=0;round=0;current=null;$('score').textContent='Score: 0';$('round').textContent='Ready when you are';$('question-area').classList.add('hidden');$('game-empty').classList.remove('hidden');$('game-empty').textContent='Score reset. Start a new game when ready.'};
-async function refreshStatus(){try{const s=await api('/api/status');$('movie-count').textContent=s.movies;$('playable-count').textContent=s.eligible_movies;$('plex-state').textContent=s.plex_configured?'Configured':'Needs setup';$('job-status').textContent=s.job.message+(s.job.running?' · '+s.job.processed+'/'+s.job.total:'');$('progress-bar').style.width=s.job.total?Math.round(s.job.processed/s.job.total*100)+'%':'0%'}catch(e){$('job-status').textContent=e.message}}
-$('test-plex').onclick=async()=>{try{const d=await api('/api/plex/test');$('job-status').textContent='Connected to '+d.server+'. Movie libraries: '+d.sections.filter(s=>s.type==='movie').map(s=>s.title+' (ID '+s.key+')').join(', ')}catch(e){$('job-status').textContent=e.message}};
-$('scan').onclick=async()=>{try{await api('/api/scan',{method:'POST'});refreshStatus();pollJob()}catch(e){$('job-status').textContent=e.message}};
-let poller=null;function pollJob(){if(poller)clearInterval(poller);poller=setInterval(async()=>{await refreshStatus();const s=await api('/api/status');if(!s.job.running){clearInterval(poller);poller=null}},2500)}
-async function loadMovies(q=''){try{const d=await api('/api/movies?q='+encodeURIComponent(q));$('movie-list').innerHTML='';d.items.forEach(m=>{const el=document.createElement('div');el.className='movie';el.innerHTML='<strong></strong><div class="muted"></div>';el.querySelector('strong').textContent=m.title+(m.year?' ('+m.year+')':'');el.querySelector('.muted').textContent=m.playable?'Playable':'Not playable (missing path or duration < 60 sec)';$('movie-list').appendChild(el)});if(!d.items.length)$('movie-list').textContent='No movies imported yet.'}catch(e){$('movie-list').textContent=e.message}}
-$('search').oninput=e=>loadMovies(e.target.value);
-refreshStatus();setInterval(()=>{if(!$('admin').classList.contains('hidden'))refreshStatus()},5000);
+const $ = id => document.getElementById(id);
+let score = 0, round = 0, current = null, answered = false;
+let roomCode = null, roomToken = null, roomPoller = null, roomBusy = false, roomViewKey = '';
+let roomImageData = '', roomImageRound = 0;
+const roomView = $('room-view');
+const ROOM_STORAGE_KEY = 'plexTriviaRoom';
+
+async function api(path, options = {}) {
+  const response = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...options });
+  let data = {};
+  try { data = await response.json(); } catch {}
+  if (!response.ok) throw new Error(data.detail || response.statusText);
+  return data;
+}
+function showTab(name) {
+  document.querySelectorAll('.tab').forEach(button => button.classList.toggle('active', button.dataset.tab === name));
+  ['play', 'together', 'library', 'admin'].forEach(id => $(id).classList.toggle('hidden', id !== name));
+  if (name === 'admin') { refreshStatus(); loadCollections(); }
+  if (name === 'library') loadMovies();
+}
+document.querySelectorAll('.tab').forEach(button => button.onclick = () => showTab(button.dataset.tab));
+
+async function newQuestion() {
+  answered = false;
+  $('feedback').textContent = '';
+  $('next').classList.add('hidden');
+  $('choices').replaceChildren();
+  $('start').disabled = true;
+  $('next').disabled = true;
+  $('game-empty').textContent = 'Preparing a still from the next movie…';
+  $('game-empty').classList.remove('hidden');
+  $('question-area').classList.add('hidden');
+  try {
+    current = await api('/api/question', { method: 'POST' });
+    $('game-empty').classList.add('hidden');
+    $('question-area').classList.remove('hidden');
+    $('still').src = current.image;
+    $('round').textContent = 'Question ' + (round + 1);
+    current.choices.forEach(choice => {
+      const button = document.createElement('button');
+      button.className = 'choice';
+      button.textContent = choice.label;
+      button.onclick = () => submitAnswer(choice.id, button);
+      $('choices').appendChild(button);
+    });
+  } catch (error) {
+    $('game-empty').textContent = error.message;
+    $('game-empty').classList.remove('hidden');
+    $('question-area').classList.add('hidden');
+  } finally {
+    $('start').disabled = false;
+    $('next').disabled = false;
+  }
+}
+async function submitAnswer(id, button) {
+  if (answered) return;
+  answered = true;
+  document.querySelectorAll('#choices .choice').forEach(choice => choice.disabled = true);
+  try {
+    const result = await api('/api/answer', {
+      method: 'POST',
+      body: JSON.stringify({ question_id: current.question_id, movie_id: id })
+    });
+    if (result.correct) {
+      score += 100;
+      $('feedback').textContent = '✓ Correct! ' + result.correct_movie;
+      $('feedback').style.color = 'var(--good)';
+      button.classList.add('correct');
+    } else {
+      $('feedback').textContent = '✕ Not quite. The answer was ' + result.correct_movie;
+      $('feedback').style.color = 'var(--bad)';
+      button.classList.add('wrong');
+    }
+    $('score').textContent = 'Score: ' + score;
+    round++;
+    $('round').textContent = 'Completed ' + round + ' questions';
+    $('next').classList.remove('hidden');
+  } catch (error) {
+    $('feedback').textContent = error.message;
+  }
+}
+$('start').onclick = () => { if (round === 0) score = 0; newQuestion(); };
+$('next').onclick = newQuestion;
+$('reset').onclick = () => {
+  score = 0; round = 0; current = null;
+  $('score').textContent = 'Score: 0';
+  $('round').textContent = 'Ready when you are';
+  $('question-area').classList.add('hidden');
+  $('game-empty').classList.remove('hidden');
+  $('game-empty').textContent = 'Score reset. Start a new game when ready.';
+};
+
+async function refreshStatus() {
+  try {
+    const status = await api('/api/status');
+    $('movie-count').textContent = status.movies;
+    $('playable-count').textContent = status.eligible_movies;
+    $('plex-state').textContent = status.plex_configured ? 'Configured' : 'Needs setup';
+    $('job-status').textContent = status.job.message + (status.job.running ? ' · ' + status.job.processed + '/' + status.job.total : '');
+    $('progress-bar').style.width = status.job.total ? Math.round(status.job.processed / status.job.total * 100) + '%' : '0%';
+  } catch (error) { $('job-status').textContent = error.message; }
+}
+async function loadCollections() {
+  try {
+    const data = await api('/api/collections');
+    const list = $('collection-list');
+    list.replaceChildren();
+    if (!data.items.length) {
+      $('collection-status').textContent = 'No Plex collections found. Scan your movie library to import them.';
+      return;
+    }
+    data.items.forEach(collection => {
+      const option = document.createElement('label');
+      const checkbox = document.createElement('input');
+      const details = document.createElement('span');
+      option.className = 'collection-option';
+      checkbox.type = 'checkbox';
+      checkbox.value = collection.key;
+      checkbox.checked = collection.excluded;
+      details.appendChild(document.createTextNode(collection.title));
+      const metadata = document.createElement('small');
+      metadata.textContent = collection.available
+        ? collection.section
+        : 'No longer found in the latest Plex scan; uncheck to remove this exclusion.';
+      details.appendChild(metadata);
+      option.append(checkbox, details);
+      list.appendChild(option);
+    });
+    const excluded = data.items.filter(collection => collection.excluded).length;
+    $('collection-status').textContent = data.items.length + ' collections available · ' + excluded + ' excluded';
+  } catch (error) { $('collection-status').textContent = error.message; }
+}
+$('save-exclusions').onclick = async () => {
+  const button = $('save-exclusions');
+  const collectionKeys = [...$('collection-list').querySelectorAll('input[type="checkbox"]:checked')]
+    .map(checkbox => checkbox.value);
+  button.disabled = true;
+  try {
+    const result = await api('/api/collections/excluded', {
+      method: 'PUT',
+      body: JSON.stringify({ collection_keys: collectionKeys })
+    });
+    $('collection-status').textContent = 'Saved. ' + result.excluded + ' collection' + (result.excluded === 1 ? '' : 's') + ' excluded.';
+    await refreshStatus();
+    await loadCollections();
+  } catch (error) { $('collection-status').textContent = error.message; }
+  finally { button.disabled = false; }
+};
+$('test-plex').onclick = async () => {
+  try {
+    const data = await api('/api/plex/test');
+    $('job-status').textContent = 'Connected to ' + data.server + '. Movie libraries: ' +
+      data.sections.filter(section => section.type === 'movie').map(section => section.title + ' (ID ' + section.key + ')').join(', ');
+  } catch (error) { $('job-status').textContent = error.message; }
+};
+$('scan').onclick = async () => {
+  try { await api('/api/scan', { method: 'POST' }); refreshStatus(); pollJob(); }
+  catch (error) { $('job-status').textContent = error.message; }
+};
+let poller = null;
+function pollJob() {
+  if (poller) clearInterval(poller);
+  poller = setInterval(async () => {
+    await refreshStatus();
+    const status = await api('/api/status');
+    if (!status.job.running) { clearInterval(poller); poller = null; loadCollections(); }
+  }, 2500);
+}
+async function loadMovies(query = '') {
+  try {
+    const data = await api('/api/movies?q=' + encodeURIComponent(query));
+    $('movie-list').replaceChildren();
+    data.items.forEach(movie => {
+      const item = document.createElement('div');
+      const title = document.createElement('strong');
+      const detail = document.createElement('div');
+      item.className = 'movie';
+      detail.className = 'muted';
+      title.textContent = movie.title + (movie.year ? ' (' + movie.year + ')' : '');
+      detail.textContent = movie.excluded ? 'Excluded via Plex collection'
+        : movie.playable ? 'Playable' : 'Not playable (missing path or duration < 60 sec)';
+      item.append(title, detail);
+      $('movie-list').appendChild(item);
+    });
+    if (!data.items.length) $('movie-list').textContent = 'No movies imported yet.';
+  } catch (error) { $('movie-list').textContent = error.message; }
+}
+$('search').oninput = event => loadMovies(event.target.value);
+
+function setRoomCredentials(code, token, role) {
+  roomCode = code.toUpperCase();
+  roomToken = token;
+  localStorage.setItem(ROOM_STORAGE_KEY, JSON.stringify({ code: roomCode, token, role }));
+}
+function roomAction(path) {
+  return api('/api/rooms/' + encodeURIComponent(roomCode) + '/' + path, {
+    method: 'POST',
+    body: JSON.stringify({ token: roomToken })
+  });
+}
+function roomState() {
+  return api('/api/rooms/' + encodeURIComponent(roomCode) + '/state?token=' + encodeURIComponent(roomToken));
+}
+function roomElement(tag, className = '', text = '') {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text) element.textContent = text;
+  return element;
+}
+function roomRoster(players, revealed = false) {
+  const list = roomElement('ol', 'room-roster');
+  [...players].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name)).forEach(player => {
+    const item = roomElement('li');
+    const name = roomElement('span', '', player.name + (revealed && player.answered ? (player.correct ? ' · Correct' : ' · Missed') : ''));
+    const points = roomElement('strong', '', player.score + ' pts');
+    item.append(name, points);
+    list.appendChild(item);
+  });
+  if (!players.length) list.appendChild(roomElement('li', 'muted', 'Waiting for players to join…'));
+  return list;
+}
+function roomCodeCard(code) {
+  const card = roomElement('div', 'room-code');
+  card.append(roomElement('span', 'muted', 'JOIN CODE'), roomElement('strong', '', code));
+  return card;
+}
+function renderRoomState(state) {
+  const signature = JSON.stringify([
+    state.role, state.phase, state.round, state.players, state.answered_count,
+    state.player_answered, state.correct_movie, state.player_correct
+  ]);
+  if (signature !== roomViewKey) {
+    roomViewKey = signature;
+    const view = $('room-view');
+    view.replaceChildren();
+    view.classList.remove('hidden');
+    $('room-setup').classList.add('hidden');
+
+    const heading = roomElement('h2', '', state.role === 'host' ? 'TV host · Room ' + state.room_code : 'Room ' + state.room_code);
+    const error = roomElement('p', 'muted');
+    error.id = 'room-error';
+    view.append(heading, error);
+
+    if (state.phase === 'lobby') {
+      view.append(roomCodeCard(state.room_code));
+      view.append(roomElement('p', 'muted', 'Join at ' + location.host + ' and choose Play together.'));
+      view.append(roomRoster(state.players));
+      if (state.role === 'host') {
+        const start = roomElement('button', '', 'Start game');
+        start.onclick = async () => {
+          start.disabled = true;
+          try { await roomAction('start'); await refreshRoom(); }
+          catch (failure) { showRoomError(failure.message); start.disabled = false; }
+        };
+        view.append(start);
+      } else {
+        view.append(roomElement('p', 'muted', 'You’re in. Keep this page open and watch the TV.'));
+      }
+    } else if (state.phase === 'preparing') {
+      view.append(roomElement('p', 'muted', 'Preparing the next movie still…'));
+    } else if (state.phase === 'question') {
+      view.append(roomElement('p', 'room-timer', state.seconds_left + 's'));
+      const responseCount = roomElement('p', 'muted', state.answered_count + ' of ' + state.players.length + ' players answered');
+      responseCount.id = 'room-responses';
+      view.append(responseCount);
+      if (state.role === 'host') {
+        view.append(roomElement('p', 'muted', 'Question ' + state.round + ' · Players are answering on their phones.'));
+        const image = roomElement('img', 'room-still');
+        image.alt = 'Current movie still';
+        image.id = 'room-still';
+        view.append(image);
+        const choices = roomElement('div', 'choices');
+        state.question.choices.forEach(choice => choices.appendChild(roomElement('div', 'choice', choice.label)));
+        view.append(choices);
+        if (roomImageRound === state.round && roomImageData) {
+          image.src = roomImageData;
+        } else {
+          api('/api/rooms/' + encodeURIComponent(roomCode) + '/image?token=' + encodeURIComponent(roomToken))
+            .then(data => {
+              if (roomCode === state.room_code && state.round === Number(roomView.dataset.round)) {
+                roomImageData = data.image;
+                roomImageRound = state.round;
+                image.src = data.image;
+              }
+            })
+            .catch(failure => showRoomError(failure.message));
+        }
+        roomView.dataset.round = String(state.round);
+      } else {
+        view.append(roomElement('p', 'muted', 'Look at the TV, then tap your guess.'));
+        const choices = roomElement('div', 'choices');
+        state.question.choices.forEach(choice => {
+          const button = roomElement('button', 'choice', choice.label);
+          button.disabled = state.player_answered;
+          button.onclick = async () => {
+            choices.querySelectorAll('button').forEach(item => item.disabled = true);
+            try {
+              await api('/api/rooms/' + encodeURIComponent(roomCode) + '/answer', {
+                method: 'POST', body: JSON.stringify({ token: roomToken, movie_id: choice.id })
+              });
+              await refreshRoom();
+            } catch (failure) { showRoomError(failure.message); }
+          };
+          choices.appendChild(button);
+        });
+        view.append(choices);
+        if (state.player_answered) view.append(roomElement('p', 'muted', 'Answer locked in. Wait for the reveal.'));
+      }
+    } else if (state.phase === 'reveal') {
+      view.append(roomElement('div', 'status', 'Answer: ' + state.correct_movie));
+      if (state.role === 'player') {
+        const feedback = state.player_answered
+          ? (state.player_correct ? 'You got it! +100 points' : 'Not this time — no points this round.')
+          : 'Time ran out before you answered.';
+        const feedbackMessage = roomElement('p', 'feedback', feedback);
+        feedbackMessage.setAttribute('aria-live', 'polite');
+        view.append(feedbackMessage);
+      }
+      view.append(roomRoster(state.players, true));
+      if (state.role === 'host') {
+        const next = roomElement('button', '', 'Next question');
+        next.onclick = async () => {
+          next.disabled = true;
+          try { await roomAction('next'); await refreshRoom(); }
+          catch (failure) { showRoomError(failure.message); next.disabled = false; }
+        };
+        view.append(next);
+      } else {
+        view.append(roomElement('p', 'muted', 'Waiting for the host to start the next question.'));
+      }
+    }
+
+    const leave = roomElement('button', 'ghost', 'Leave room');
+    leave.style.marginLeft = '10px';
+    leave.onclick = leaveRoom;
+    view.append(leave);
+  }
+  const timer = $('room-view').querySelector('.room-timer');
+  if (timer) timer.textContent = state.seconds_left + 's';
+  const responses = $('room-view').querySelector('#room-responses');
+  if (responses) responses.textContent = state.answered_count + ' of ' + state.players.length + ' players answered';
+}
+function showRoomError(message) {
+  const error = $('room-view').querySelector('#room-error') || $('room-status');
+  error.textContent = message;
+  error.classList.remove('hidden');
+}
+async function refreshRoom() {
+  if (!roomCode || !roomToken || roomBusy) return;
+  roomBusy = true;
+  try {
+    const state = await roomState();
+    renderRoomState(state);
+  } catch (error) {
+    showRoomError(error.message);
+  } finally { roomBusy = false; }
+}
+function startRoomPolling() {
+  if (roomPoller) clearInterval(roomPoller);
+  roomPoller = setInterval(refreshRoom, 1000);
+  refreshRoom();
+}
+function leaveRoom() {
+  if (roomPoller) clearInterval(roomPoller);
+  roomPoller = null;
+  roomCode = roomToken = null;
+  roomViewKey = '';
+  roomImageData = '';
+  roomImageRound = 0;
+  localStorage.removeItem(ROOM_STORAGE_KEY);
+  $('room-view').replaceChildren();
+  $('room-view').classList.add('hidden');
+  $('room-setup').classList.remove('hidden');
+  $('room-status').classList.add('hidden');
+}
+$('create-room').onclick = async () => {
+  try {
+    const room = await api('/api/rooms', { method: 'POST' });
+    setRoomCredentials(room.room_code, room.token, 'host');
+    startRoomPolling();
+  } catch (error) { showRoomError(error.message); }
+};
+$('join-room-form').onsubmit = async event => {
+  event.preventDefault();
+  const code = $('join-code').value.trim().toUpperCase();
+  const name = $('join-name').value.trim();
+  try {
+    const joined = await api('/api/rooms/' + encodeURIComponent(code) + '/join', {
+      method: 'POST', body: JSON.stringify({ name })
+    });
+    setRoomCredentials(joined.room_code, joined.token, 'player');
+    startRoomPolling();
+  } catch (error) { showRoomError(error.message); }
+};
+try {
+  const saved = JSON.parse(localStorage.getItem(ROOM_STORAGE_KEY) || 'null');
+  if (saved && saved.code && saved.token) {
+    roomCode = saved.code;
+    roomToken = saved.token;
+    showTab('together');
+    startRoomPolling();
+  }
+} catch { localStorage.removeItem(ROOM_STORAGE_KEY); }
+
+refreshStatus();
+setInterval(() => { if (!$('admin').classList.contains('hidden')) refreshStatus(); }, 5000);
 </script>
 </body></html>

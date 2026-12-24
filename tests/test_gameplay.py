@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import sqlite3
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import main
@@ -67,6 +69,35 @@ class OnDemandGameplayTests(unittest.TestCase):
             self.assertEqual(count, 1)
         self.assertIn("image", fifth)
 
+    def test_existing_database_migrates_movie_genres_column(self) -> None:
+        current_path = main.DB_PATH
+        main.DB_PATH = Path(self.temp_dir.name) / "legacy.db"
+        try:
+            with main.db() as conn:
+                conn.execute("""CREATE TABLE movies (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  plex_rating_key TEXT UNIQUE NOT NULL,
+                  title TEXT NOT NULL,
+                  year INTEGER,
+                  duration_ms INTEGER,
+                  file_path TEXT,
+                  thumb TEXT,
+                  imported_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )""")
+                conn.execute(
+                    "INSERT INTO movies(plex_rating_key,title,year) VALUES(?,?,?)",
+                    ("legacy", "Legacy Movie", 1970),
+                )
+            main.init_db()
+            with main.db() as conn:
+                row = conn.execute(
+                    "SELECT title,genres_json FROM movies WHERE plex_rating_key='legacy'"
+                ).fetchone()
+            self.assertEqual(row["title"], "Legacy Movie")
+            self.assertEqual(json.loads(row["genres_json"]), [])
+        finally:
+            main.DB_PATH = current_path
+
     def test_generated_image_is_not_written_to_disk(self) -> None:
         before = set(Path(self.temp_dir.name).rglob("*"))
         main.new_question()
@@ -112,6 +143,122 @@ class OnDemandGameplayTests(unittest.TestCase):
                          ("legacy-question", frame_id, movie["id"], "[]"))
         legacy = main.answer(main.AnswerBody(question_id="legacy-question", movie_id=movie["id"]))
         self.assertTrue(legacy["correct"])
+
+    def test_collection_exclusions_apply_to_questions_and_choices(self) -> None:
+        with main.db() as conn:
+            conn.execute(
+                """INSERT INTO movies(plex_rating_key,title,year,duration_ms,file_path)
+                   VALUES(?,?,?,?,?)""",
+                ("crap-key", "Craptastic Movie", 1985, 120_000, "/media/crap.mkv"),
+            )
+            excluded_id = conn.execute(
+                "SELECT id FROM movies WHERE plex_rating_key='crap-key'"
+            ).fetchone()["id"]
+            conn.execute(
+                "INSERT INTO plex_collections(collection_key,title,section_title) VALUES(?,?,?)",
+                ("1:23", "Craptastic", "Movies"),
+            )
+            conn.execute(
+                "INSERT INTO movie_collections(movie_id,collection_key) VALUES(?,?)",
+                (excluded_id, "1:23"),
+            )
+        main.update_excluded_collections(main.ExcludedCollectionsBody(collection_keys=["1:23"]))
+        collections = main.list_collections()["items"]
+        self.assertTrue(next(item for item in collections if item["key"] == "1:23")["excluded"])
+
+        question = main.new_question()
+        with main.db() as conn:
+            correct_id = conn.execute(
+                "SELECT movie_id FROM game_questions WHERE id=?",
+                (question["question_id"],),
+            ).fetchone()["movie_id"]
+            choices = conn.execute(
+                "SELECT choices_json FROM game_questions WHERE id=?",
+                (question["question_id"],),
+            ).fetchone()["choices_json"]
+        choice_ids = {choice["id"] for choice in json.loads(choices)}
+        self.assertNotEqual(correct_id, excluded_id)
+        self.assertNotIn(excluded_id, choice_ids)
+
+    def test_distractors_prefer_matching_genre_and_nearby_year(self) -> None:
+        correct = {"id": 1, "year": 2005, "genres_json": '["Sci-Fi"]'}
+        candidates = [
+            {"id": 2, "title": "Nearby sci-fi", "year": 2004, "genres_json": '["Sci-Fi"]'},
+            {"id": 3, "title": "Old sci-fi", "year": 1980, "genres_json": '["Sci-Fi"]'},
+            {"id": 4, "title": "New sci-fi", "year": 2021, "genres_json": '["Sci-Fi"]'},
+            {"id": 5, "title": "Nearby drama", "year": 2007, "genres_json": '["Drama"]'},
+        ]
+        distractors = main.select_distractors(correct, candidates)
+        self.assertIn(2, {movie["id"] for movie in distractors})
+        self.assertEqual({movie["id"] for movie in distractors}, {2, 3, 4})
+
+    def test_scan_imports_genres_and_collection_memberships(self) -> None:
+        movie = SimpleNamespace(
+            ratingKey=100,
+            title="Craptastic Film",
+            year=1985,
+            genres=[SimpleNamespace(tag="Science Fiction")],
+            duration=120_000,
+            media=[SimpleNamespace(parts=[SimpleNamespace(file="/media/craptastic.mkv")])],
+            thumb=None,
+        )
+        collection = SimpleNamespace(
+            id=23,
+            tag="Craptastic",
+            items=lambda: [movie],
+        )
+        section = SimpleNamespace(
+            key=1,
+            title="Movies",
+            type="movie",
+            all=lambda: [movie],
+            collections=lambda: [collection],
+        )
+        plex = SimpleNamespace(library=SimpleNamespace(sections=lambda: [section]))
+
+        with patch.object(main, "plex_connection", return_value=plex):
+            main.scan_library()
+
+        with main.db() as conn:
+            row = conn.execute(
+                "SELECT id,genres_json FROM movies WHERE plex_rating_key='100'"
+            ).fetchone()
+            membership = conn.execute(
+                """SELECT pc.title,mc.collection_key FROM movie_collections mc
+                   JOIN plex_collections pc ON pc.collection_key=mc.collection_key
+                   WHERE mc.movie_id=?""",
+                (row["id"],),
+            ).fetchone()
+        self.assertEqual(json.loads(row["genres_json"]), ["Science Fiction"])
+        self.assertEqual(membership["title"], "Craptastic")
+        self.assertEqual(membership["collection_key"], "1:23")
+
+    def test_room_round_scores_correct_answers_after_countdown(self) -> None:
+        room = main.create_room()
+        code = room["room_code"]
+        self.addCleanup(main._rooms.pop, code, None)
+        player = main.join_room(code, main.RoomJoinBody(name="Alex"))
+        main.join_room(code, main.RoomJoinBody(name="Sam"))
+        main.start_room(code, main.RoomActionBody(token=room["token"]))
+
+        with main.db() as conn:
+            question = conn.execute(
+                "SELECT id,movie_id FROM game_questions ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+        main.submit_room_answer(
+            code, main.RoomAnswerBody(token=player["token"], movie_id=question["movie_id"])
+        )
+        before_reveal = main.room_state(code, player["token"])
+        self.assertEqual(before_reveal["phase"], "question")
+        self.assertIsNone(before_reveal["player_correct"])
+        self.assertNotIn("image", before_reveal["question"])
+
+        main._rooms[code]["deadline"] = 0
+        after_reveal = main.room_state(code, player["token"])
+        self.assertEqual(after_reveal["phase"], "reveal")
+        self.assertTrue(after_reveal["player_correct"])
+        scores = {entry["name"]: entry["score"] for entry in after_reveal["players"]}
+        self.assertEqual(scores, {"Alex": 100, "Sam": 0})
 
 
 if __name__ == "__main__":
