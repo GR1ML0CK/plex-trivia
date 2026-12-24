@@ -204,7 +204,7 @@ class OnDemandGameplayTests(unittest.TestCase):
         )
         collection = SimpleNamespace(
             key="/library/sections/1/all?type=2&id=23",
-            tag="Craptastic",
+            title="Craptastic",
             items=lambda: [movie],
         )
         section = SimpleNamespace(
@@ -259,6 +259,32 @@ class OnDemandGameplayTests(unittest.TestCase):
         self.assertTrue(after_reveal["player_correct"])
         scores = {entry["name"]: entry["score"] for entry in after_reveal["players"]}
         self.assertEqual(scores, {"Alex": 100, "Sam": 0})
+
+    def test_room_reveals_as_soon_as_all_players_answer(self) -> None:
+        room = main.create_room()
+        code = room["room_code"]
+        self.addCleanup(main._rooms.pop, code, None)
+        first = main.join_room(code, main.RoomJoinBody(name="Alex"))
+        second = main.join_room(code, main.RoomJoinBody(name="Sam"))
+        main.start_room(code, main.RoomActionBody(token=room["token"]))
+        state = main.room_state(code, first["token"])
+        choices = state["question"]["choices"]
+        with main.db() as conn:
+            correct_id = conn.execute(
+                "SELECT movie_id FROM game_questions ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()["movie_id"]
+        wrong_id = next(choice["id"] for choice in choices if choice["id"] != correct_id)
+
+        main.submit_room_answer(code, main.RoomAnswerBody(token=first["token"], movie_id=correct_id))
+        self.assertEqual(main.room_state(code, second["token"])["phase"], "question")
+        main.submit_room_answer(code, main.RoomAnswerBody(token=second["token"], movie_id=wrong_id))
+
+        revealed = main.room_state(code, first["token"])
+        self.assertEqual(revealed["phase"], "reveal")
+        self.assertEqual(
+            {player["name"]: player["score"] for player in revealed["players"]},
+            {"Alex": 100, "Sam": 0},
+        )
 
 
 if __name__ == "__main__":

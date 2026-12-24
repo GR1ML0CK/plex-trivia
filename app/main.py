@@ -180,6 +180,14 @@ def update_job(**kwargs: Any) -> None:
     _job_state.update(kwargs)
 
 
+def plex_collection_title(collection: Any) -> str:
+    for attribute in ("tag", "title", "name"):
+        title = getattr(collection, attribute, None)
+        if title and str(title).strip():
+            return str(title).strip()
+    raise RuntimeError(f"Plex collection {getattr(collection, 'key', '(unknown)')} has no readable name.")
+
+
 def scan_library() -> None:
     with _job_lock:
         update_job(running=True, message="Connecting to Plex…", processed=0, total=0)
@@ -226,7 +234,7 @@ def scan_library() -> None:
             for section in sections:
                 for collection in section.collections():
                     collection_key = f"{section.key}:{collection.key}"
-                    collection_rows.append((collection_key, collection.tag, section.title))
+                    collection_rows.append((collection_key, plex_collection_title(collection), section.title))
                     collection_memberships.extend(
                         (str(item.ratingKey), collection_key) for item in collection.items()
                     )
@@ -565,7 +573,12 @@ def _check_host(room: dict[str, Any], token: str) -> None:
 
 
 def _close_room_round(room: dict[str, Any]) -> None:
-    if room["phase"] != "question" or time.time() < room["deadline"]:
+    if room["phase"] != "question":
+        return
+    all_players_answered = bool(room["players"]) and all(
+        player["answer"] is not None for player in room["players"].values()
+    )
+    if time.time() < room["deadline"] and not all_players_answered:
         return
     for player in room["players"].values():
         if player["answer"] == room["correct_movie_id"]:
@@ -742,4 +755,5 @@ def submit_room_answer(code: str, body: RoomAnswerBody) -> dict[str, str]:
             raise HTTPException(422, "Choose one of the answers shown for this question.")
         player["answer"] = body.movie_id
         room["updated_at"] = time.time()
+        _close_room_round(room)
     return {"message": "Answer submitted."}

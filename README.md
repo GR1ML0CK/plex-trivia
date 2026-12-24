@@ -100,7 +100,7 @@ The admin page lists Plex collections after a library scan. Select collections t
 1. Open the app on the TV, select **Play together**, and create a room.
 2. On each phone, open the same app address, select **Play together**, enter the room code and a player name.
 3. Start the game from the TV. The still and answer options appear on the TV; players submit their guesses on their phones.
-4. Each round accepts answers for 20 seconds, then reveals the answer and awards 100 points for each correct guess. The TV host starts the next round.
+4. Each round accepts answers for up to 30 seconds. Once everyone has answered, the answer is revealed early; otherwise the timer reveals it when it expires. Each correct guess earns 100 points, and the TV host starts the next round.
 
 Multiplayer rooms and scores live in the running app process. They are lost when the app restarts, and the room host and players must stay connected to the same app instance on the home network. Rooms support up to 20 players. This mode uses one-second polling rather than a persistent realtime connection.
 
@@ -109,7 +109,7 @@ Multiplayer rooms and scores live in the running app process. They are lost when
 - At least four eligible, non-excluded movies are required. Solo scores are local to the browser; multiplayer rooms and scores are temporary.
 - Only movies with a readable mounted path and known duration of at least 60 seconds can be selected.
 - Still selection is sampled between approximately 8% and 88% of movie duration. It does not detect credits, black frames, logos, or spoilers intelligently.
-- Solo play awards 100 points per correct answer and has no timer. Multiplayer uses timed 20-second rounds; persistent player profiles are not implemented.
+- Solo play awards 100 points per correct answer and has no timer. Multiplayer rounds reveal when everyone answers or after 30 seconds; persistent player profiles are not implemented.
 - Movie metadata and game-cycle history are stored in `/app/data`. Existing frame files and records from older versions are retained but are no longer used for gameplay.
 - The service is intended for a trusted home LAN. It has no user authentication and should not be exposed directly to the internet.
 - Media access is read-only. Plex is never modified.

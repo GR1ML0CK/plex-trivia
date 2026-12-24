@@ -122,12 +122,15 @@ button:disabled { opacity: .48; cursor: not-allowed; }
   .tab { min-height: 46px; padding: 10px 6px; font-size: 14px; }
   .panel { padding: 18px; border-radius: 18px; }
   .game-head { align-items: flex-start; flex-direction: column; gap: 14px; }
+  #play.has-question .game-head { align-items: center; flex-direction: row; gap: 12px; }
   .stats { grid-template-columns: 1fr; gap: 9px; }
   .stat { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; }
   .stat strong { font-size: 22px !important; }
   .choices { grid-template-columns: 1fr; gap: 9px; }
   .choice { min-height: 58px; }
   .still { max-height: 38vh; margin: 16px 0 14px; }
+  #play.has-question .still { max-height: 27vh; margin: 12px 0; }
+  #play.has-answer .still { max-height: 20vh; }
   .actions > button { flex: 1 1 145px; }
 }
 @media (min-width: 1200px) and (min-height: 700px) {
@@ -157,9 +160,52 @@ button:disabled { opacity: .48; cursor: not-allowed; }
 .collection-option input { width: 22px; height: 22px; accent-color: var(--accent-strong); }
 .collection-option span { flex: 1; }
 .collection-option small { display: block; color: var(--muted); }
+#room-view:not(.hidden) { display: flex; flex-direction: column; gap: 12px; }
+#room-view > h2, #room-view > p, #room-view > .status, #room-view > .room-code, #room-view > .room-roster { margin: 0; }
+.tv-question-layout { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(260px, 1fr); gap: 16px; min-height: 0; }
+.tv-question-layout .room-still { height: 100%; max-height: 54vh; margin: 0; }
+.tv-question-layout .choices { grid-template-columns: 1fr; grid-template-rows: repeat(4, minmax(0, 1fr)); min-height: 0; }
+#feedback:empty { display: none; }
 @media (max-width: 640px) {
   .join-form { grid-template-columns: 1fr; }
   .join-form button { width: 100%; }
+  #room-view { gap: 10px; }
+  .tv-question-layout { grid-template-columns: 1fr; }
+  .tv-question-layout .room-still { max-height: 34vh; }
+}
+@media (min-width: 1000px) and (orientation: landscape) {
+  body.tv-game { width: 100%; height: 100dvh; overflow: hidden; }
+  body.tv-game header, body.tv-game .tabs { display: none; }
+  body.tv-game .wrap { width: 100%; height: 100dvh; margin: 0; padding: 16px 24px; }
+  body.tv-game #together:not(.hidden) { height: 100%; padding: 20px 24px; overflow: hidden; }
+  body.tv-game #room-view:not(.hidden) { height: 100%; min-height: 0; gap: 10px; overflow: hidden; }
+  body.tv-game #room-view > h2 { flex: 0 0 auto; margin: 0; font-size: clamp(24px, 2.4vw, 36px); }
+  body.tv-game #room-view > p { flex: 0 0 auto; margin: 0; }
+  body.tv-game #room-view > #room-error:empty { display: none; }
+  body.tv-game #room-view > .room-timer { font-size: clamp(28px, 3vw, 42px); line-height: 1; }
+  body.tv-game #room-view > .room-responses { font-size: 16px; }
+  body.tv-game .tv-question-layout { flex: 1 1 auto; grid-template-columns: minmax(0, 1.65fr) minmax(340px, .9fr); gap: 20px; overflow: hidden; }
+  body.tv-game .tv-question-layout .room-still { min-height: 0; max-height: none; }
+  body.tv-game .tv-question-layout .choices { grid-template-rows: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  body.tv-game .tv-question-layout .choice { height: 100%; min-height: 0; font-size: clamp(18px, 1.65vw, 26px); }
+  body.tv-game #room-view > .ghost { display: none; }
+  body.tv-game #play:not(.hidden) { display: flex; height: 100%; flex-direction: column; gap: 12px; overflow: hidden; padding: 22px 30px; }
+  body.tv-game #play .game-head { flex: 0 0 auto; align-items: center; flex-direction: row; }
+  body.tv-game #play #question-area:not(.hidden) {
+    display: grid;
+    flex: 1 1 auto;
+    min-height: 0;
+    grid-template-columns: minmax(0, 1.65fr) minmax(340px, .9fr);
+    grid-template-rows: minmax(0, 1fr) auto auto;
+    grid-template-areas: "still choices" "still feedback" "still next";
+    gap: 12px 20px;
+  }
+  body.tv-game #play #still { grid-area: still; width: 100%; height: 100%; max-height: none; margin: 0; }
+  body.tv-game #play #choices { grid-area: choices; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: stretch; gap: 10px; }
+  body.tv-game #play #choices .choice { height: 100%; min-height: 0; padding: 12px; font-size: clamp(17px, 1.5vw, 24px); }
+  body.tv-game #play #feedback { grid-area: feedback; margin: 0; }
+  body.tv-game #play #next { grid-area: next; justify-self: start; }
+  body.tv-game #play .actions { display: none; }
 }
 </style>
 </head>
@@ -228,6 +274,7 @@ document.querySelectorAll('.tab').forEach(button => button.onclick = () => showT
 
 async function newQuestion() {
   answered = false;
+  $('play').classList.remove('has-answer');
   $('feedback').textContent = '';
   $('next').classList.add('hidden');
   $('choices').replaceChildren();
@@ -236,10 +283,15 @@ async function newQuestion() {
   $('game-empty').textContent = 'Preparing a still from the next movie…';
   $('game-empty').classList.remove('hidden');
   $('question-area').classList.add('hidden');
+  if (window.matchMedia('(min-width: 1000px) and (orientation: landscape)').matches) {
+    document.body.classList.add('tv-game');
+  }
   try {
     current = await api('/api/question', { method: 'POST' });
     $('game-empty').classList.add('hidden');
     $('question-area').classList.remove('hidden');
+    $('play').classList.add('has-question');
+    $('start').classList.add('hidden');
     $('still').src = current.image;
     $('round').textContent = 'Question ' + (round + 1);
     current.choices.forEach(choice => {
@@ -250,6 +302,9 @@ async function newQuestion() {
       $('choices').appendChild(button);
     });
   } catch (error) {
+    document.body.classList.remove('tv-game');
+    $('play').classList.remove('has-question');
+    $('start').classList.remove('hidden');
     $('game-empty').textContent = error.message;
     $('game-empty').classList.remove('hidden');
     $('question-area').classList.add('hidden');
@@ -277,6 +332,7 @@ async function submitAnswer(id, button) {
       $('feedback').style.color = 'var(--bad)';
       button.classList.add('wrong');
     }
+    $('play').classList.add('has-answer');
     $('score').textContent = 'Score: ' + score;
     round++;
     $('round').textContent = 'Completed ' + round + ' questions';
@@ -289,6 +345,9 @@ $('start').onclick = () => { if (round === 0) score = 0; newQuestion(); };
 $('next').onclick = newQuestion;
 $('reset').onclick = () => {
   score = 0; round = 0; current = null;
+  $('play').classList.remove('has-question', 'has-answer');
+  $('start').classList.remove('hidden');
+  document.body.classList.remove('tv-game');
   $('score').textContent = 'Score: 0';
   $('round').textContent = 'Ready when you are';
   $('question-area').classList.add('hidden');
@@ -431,6 +490,7 @@ function roomCodeCard(code) {
   return card;
 }
 function renderRoomState(state) {
+  document.body.classList.toggle('tv-game', state.role === 'host' && state.phase !== 'lobby');
   const signature = JSON.stringify([
     state.role, state.phase, state.round, state.players, state.answered_count,
     state.player_answered, state.correct_movie, state.player_correct
@@ -466,7 +526,7 @@ function renderRoomState(state) {
       view.append(roomElement('p', 'muted', 'Preparing the next movie still…'));
     } else if (state.phase === 'question') {
       view.append(roomElement('p', 'room-timer', state.seconds_left + 's'));
-      const responseCount = roomElement('p', 'muted', state.answered_count + ' of ' + state.players.length + ' players answered');
+      const responseCount = roomElement('p', 'muted room-responses', state.answered_count + ' of ' + state.players.length + ' players answered');
       responseCount.id = 'room-responses';
       view.append(responseCount);
       if (state.role === 'host') {
@@ -474,10 +534,11 @@ function renderRoomState(state) {
         const image = roomElement('img', 'room-still');
         image.alt = 'Current movie still';
         image.id = 'room-still';
-        view.append(image);
         const choices = roomElement('div', 'choices');
         state.question.choices.forEach(choice => choices.appendChild(roomElement('div', 'choice', choice.label)));
-        view.append(choices);
+        const layout = roomElement('div', 'tv-question-layout');
+        layout.append(image, choices);
+        view.append(layout);
         if (roomImageRound === state.round && roomImageData) {
           image.src = roomImageData;
         } else {
@@ -573,6 +634,7 @@ function leaveRoom() {
   roomViewKey = '';
   roomImageData = '';
   roomImageRound = 0;
+  document.body.classList.remove('tv-game');
   localStorage.removeItem(ROOM_STORAGE_KEY);
   $('room-view').replaceChildren();
   $('room-view').classList.add('hidden');
